@@ -1,0 +1,1467 @@
+//! Selections: how much of each canvas pixel is selected (0 none, 255 all), made from shapes or by
+//! colour, and combined, inverted and feathered.
+
+use std::sync::{Arc, OnceLock};
+
+use crate::geom::Vec2;
+use crate::par::cores;
+
+/// A selection over a `width` × `height` canvas, one byte per pixel, rows top to bottom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mask {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// How a new shape joins the selection there is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combine {
+    Add,
+    Remove,
+}
+
+/// Rows of sub-samples per pixel when filling a polygon.
+const POLYGON_ROWS: usize = 4;
+
+impl Mask {
+    /// Nothing selected.
+    pub fn empty(width: u32, height: u32) -> Mask {
+        Mask { width, height, data: vec![0; width as usize * height as usize] }
+    }
+
+    /// The smallest rectangle holding everything it takes (x, y, width, height); none when it
+    /// takes nothing.
+    pub fn bounds(&self) -> Option<[u32; 4]> {
+        self.bounds_within([0, 0, self.width, self.height])
+    }
+
+    /// [`Mask::bounds`] of a mask that takes nothing outside `within` (x, y, width, height), looked
+    /// for only there: a small part of a large canvas is found without going over all of it.
+    pub fn bounds_within(&self, within: [u32; 4]) -> Option<[u32; 4]> {
+        let w = self.width as usize;
+        if w == 0 {
+            return None;
+        }
+        let [x, y, bw, bh] = within.map(|v| v as usize);
+        let (x0, x1) = (x.min(w), x.saturating_add(bw).min(w));
+        let (mut top, mut bottom, mut left, mut right) = (None, 0, usize::MAX, 0);
+        for (j, row) in self.data.chunks(w).enumerate().skip(y).take(bh) {
+            let row = row.get(x0..x1).unwrap_or_default();
+            let Some(first) = first_set(row) else { continue };
+            let last = last_set(row).unwrap_or(first);
+            top.get_or_insert(j);
+            bottom = j;
+            left = left.min(x0 + first);
+            right = right.max(x0 + last);
+        }
+        let top = top?;
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        Some([n(left), n(top), n(right - left + 1), n(bottom - top + 1)])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        first_set(&self.data).is_none()
+    }
+
+    /// The rectangle between corners `a` and `b` (canvas pixels), with partly covered edge pixels.
+    pub fn rect(width: u32, height: u32, a: Vec2, b: Vec2) -> Mask {
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        let mut m = Mask::empty(width, height);
+        let w = width as usize;
+        let cover = |lo: f32, hi: f32, p: usize| (hi.min(p as f32 + 1.0) - lo.max(p as f32)).clamp(0.0, 1.0);
+        let cols: Vec<f32> = (0..w).map(|x| cover(x0, x1, x)).collect();
+        // a row wholly inside is the same each time
+        let full: Vec<u8> = cols.iter().map(|&cx| to_byte(cx)).collect();
+        for (y, row) in m.data.chunks_exact_mut(w.max(1)).enumerate() {
+            let cy = cover(y0, y1, y);
+            if cy <= 0.0 {
+                continue;
+            }
+            if cy >= 1.0 {
+                row.copy_from_slice(&full);
+                continue;
+            }
+            for (v, cx) in row.iter_mut().zip(&cols) {
+                *v = to_byte(cx * cy);
+            }
+        }
+        m
+    }
+
+    /// The ellipse in the box between corners `a` and `b`, with soft edge pixels.
+    pub fn ellipse(width: u32, height: u32, a: Vec2, b: Vec2) -> Mask {
+        let c = a.lerp(b, 0.5);
+        let (rx, ry) = (((b.x - a.x) / 2.0).abs(), ((b.y - a.y) / 2.0).abs());
+        let mut m = Mask::empty(width, height);
+        if rx < 1e-3 || ry < 1e-3 {
+            return m;
+        }
+        let w = width as usize;
+        let (y_lo, y_hi) =
+            ((c.y - ry - 1.0).max(0.0) as usize, ((c.y + ry + 1.0).max(0.0) as usize).min(height as usize));
+        let (x_lo, x_hi) = ((c.x - rx - 1.0).max(0.0) as usize, ((c.x + rx + 1.0).max(0.0) as usize).min(w));
+        // the rows it reaches, in bands side by side
+        let reached = m.data.get_mut(y_lo * w..y_hi * w).unwrap_or_default();
+        by_bands(reached, w, |first, rows| {
+            for (y, row) in (y_lo + first..).zip(rows.chunks_mut(w.max(1))) {
+                for x in x_lo..x_hi {
+                    let p = Vec2::new((x as f32 + 0.5 - c.x) / rx, (y as f32 + 0.5 - c.y) / ry);
+                    let len = p.length();
+                    // the distance from the edge in pixels: the implicit function over its gradient
+                    let gradient = Vec2::new(p.x / rx, p.y / ry).length().max(1e-6);
+                    let distance = (len - 1.0) * len / gradient;
+                    if let Some(v) = row.get_mut(x) {
+                        *v = to_byte(0.5 - distance);
+                    }
+                }
+            }
+        });
+        m
+    }
+
+    /// The polygon through `points` (canvas pixels, closed back to the first), filled by the
+    /// non-zero rule, with partly covered edge pixels.
+    pub fn polygon(width: u32, height: u32, points: &[Vec2]) -> Mask {
+        let mut m = Mask::empty(width, height);
+        let pts: Vec<Vec2> = points.iter().copied().filter(|p| p.is_finite()).collect();
+        if pts.len() < 3 {
+            return m;
+        }
+        let w = width as usize;
+        let edges: Vec<(Vec2, Vec2)> = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| (*a, *b)).collect();
+        let (lo, hi) = pts.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        let (y_lo, y_hi) = (lo.max(0.0) as usize, (hi.max(0.0).ceil() as usize).min(height as usize));
+        // the rows it reaches, in bands side by side
+        let reached = m.data.get_mut(y_lo * w..y_hi * w).unwrap_or_default();
+        by_bands(reached, w, |first, rows| {
+            let mut coverage = vec![0.0f32; w + 1];
+            let mut crossings: Vec<(f32, i32)> = Vec::new();
+            for (k, row) in rows.chunks_mut(w.max(1)).enumerate() {
+                let y = y_lo + first + k;
+                // the columns the row's spans reach: only those are worked out (the rest stay
+                // clear), and cleared again for the next row
+                let mut reached: Option<(usize, usize)> = None;
+                for sub in 0..POLYGON_ROWS {
+                    let sy = y as f32 + (sub as f32 + 0.5) / POLYGON_ROWS as f32;
+                    crossings.clear();
+                    for &(a, b) in &edges {
+                        if (a.y <= sy) != (b.y <= sy) {
+                            let x = a.x + (sy - a.y) / (b.y - a.y) * (b.x - a.x);
+                            crossings.push((x, if b.y > a.y { 1 } else { -1 }));
+                        }
+                    }
+                    crossings.sort_by(|p, q| p.0.total_cmp(&q.0));
+                    let mut winding = 0;
+                    for pair in crossings.windows(2) {
+                        let [(x0, d), (x1, _)] = pair else { continue };
+                        winding += d;
+                        if winding != 0
+                            && let Some((a, b)) = add_span(&mut coverage, *x0, *x1, 1.0 / POLYGON_ROWS as f32)
+                        {
+                            reached = Some(reached.map_or((a, b), |(lo, hi)| (lo.min(a), hi.max(b))));
+                        }
+                    }
+                }
+                let Some((lo, hi)) = reached else { continue };
+                for (v, c) in row.iter_mut().zip(&coverage).take(hi + 1).skip(lo) {
+                    *v = to_byte(*c);
+                }
+                coverage.iter_mut().take(hi + 1).skip(lo).for_each(|c| *c = 0.0);
+            }
+        });
+        m
+    }
+
+    /// Joins `other` to this selection.
+    pub fn combine(&mut self, other: &Mask, how: Combine) {
+        for (a, &b) in self.data.iter_mut().zip(&other.data) {
+            *a = match how {
+                Combine::Add => (*a).max(b),
+                Combine::Remove => (*a).min(255 - b),
+            };
+        }
+    }
+
+    pub fn invert(&mut self) {
+        self.data.iter_mut().for_each(|v| *v = 255 - *v);
+    }
+
+    /// Softens the edges: three box blurs `radius` pixels wide each way (close to a Gaussian).
+    pub fn feather(&mut self, radius: f32) {
+        self.feather_in(radius, &mut Vec::new());
+    }
+
+    /// [`Mask::feather`] working in `room`, kept from one call to the next (a slider feathering
+    /// again and again doesn't ask the system for the memory each time).
+    pub fn feather_in(&mut self, radius: f32, room: &mut Vec<f32>) {
+        let r = radius.max(0.0).round() as usize;
+        if r == 0 {
+            return;
+        }
+        // only around what is selected can change: past three blurs' reach of it all stays clear,
+        // so the box that far around it is blurred alone (its edges clear, as the canvas's are
+        // there), with the very same sums
+        let Some([bx, by, bw, bh]) = self.bounds() else { return };
+        let reach = 3 * r + 1;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (x0, y0) = ((bx as usize).saturating_sub(reach), (by as usize).saturating_sub(reach));
+        let (x1, y1) = (((bx + bw) as usize + reach).min(w), ((by + bh) as usize + reach).min(h));
+        if (x1 - x0) * (y1 - y0) < w * h * 3 / 4 {
+            let mut part = Mask { width: (x1 - x0) as u32, height: (y1 - y0) as u32, data: Vec::new() };
+            for row in self.data.chunks(w.max(1)).skip(y0).take(y1 - y0) {
+                part.data.extend_from_slice(row.get(x0..x1).unwrap_or_default());
+            }
+            part.feather_all(r, room);
+            for (row, from) in self.data.chunks_mut(w.max(1)).skip(y0).zip(part.data.chunks((x1 - x0).max(1))) {
+                if let Some(to) = row.get_mut(x0..x1) {
+                    to.copy_from_slice(from);
+                }
+            }
+            return;
+        }
+        self.feather_all(r, room);
+    }
+
+    /// [`Mask::feather`] over the whole mask, `r` pixels a blur. Blurs across and down don't
+    /// depend on each other's order, so each row takes its three across while it is at hand, then
+    /// narrow strips of columns their three down: two passes over the picture, not six.
+    fn feather_all(&mut self, r: usize, values: &mut Vec<f32>) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        // every value is written before it is read
+        if values.len() != w * h {
+            values.clear();
+            values.resize(w * h, 0.0);
+        }
+        let data = &self.data;
+        by_bands(values, w, |first, rows| {
+            let mut line = Vec::new();
+            for (y, row) in (first..).zip(rows.chunks_mut(w)) {
+                let from = data.get(y * w..).and_then(|d| d.get(..w)).unwrap_or(&[]);
+                for (f, &v) in row.iter_mut().zip(from) {
+                    *f = f32::from(v);
+                }
+                for _ in 0..3 {
+                    blur_row(row, r, &mut line);
+                }
+            }
+        });
+        blur_columns_into(values, &mut self.data, w, h, r);
+    }
+
+    /// The pixels joined to `seed` whose colour is within `threshold` (0..1) of the seed's, in
+    /// premultiplied RGBA8 `pixels` the mask's size: an automatic selection.
+    pub fn by_colour(width: u32, height: u32, pixels: &[u8], seed: (u32, u32), threshold: f32) -> Mask {
+        ColourFlood::new(width, height, pixels, seed).map_or_else(|| Mask::empty(width, height), |f| f.mask(threshold))
+    }
+}
+
+/// How far apart two colours may be: a channel's whole range.
+const APART_MOST: u16 = 255;
+
+/// How far apart colours `a` and `b` are (premultiplied RGBA8): the most any of the four channels
+/// differs by, as ColorDrop measures them. Added up against twice a channel's range instead, black
+/// ink on a clear layer was within a threshold at twice the cover it is (fully covering at a half),
+/// and a textured pencil's line, never covering fully, let the selection through it (#480).
+fn channels_apart(a: &[u8; 4], b: &[u8; 4]) -> u16 {
+    a.iter().zip(b).map(|(x, y)| u16::from(x.abs_diff(*y))).max().unwrap_or(0)
+}
+
+/// The farthest apart (see [`channels_apart`]) a pixel is within `threshold` (0..1): a channel's
+/// range times it, the fraction dropped.
+fn threshold_cut(threshold: f32) -> u16 {
+    (threshold.clamp(0.0, 1.0) * f32::from(APART_MOST)) as u16
+}
+
+/// An automatic selection's measure of a layer from a seed, kept while its threshold is dragged:
+/// each pixel's colour difference from the seed's (see [`channels_apart`]), and, once worked out
+/// on a thread of its own, each pixel's reach (the least difference at which the selection gets to
+/// it, see [`crate::fill::reaches`]): with it a selection is one pass, until then a flood.
+pub struct ColourFlood {
+    width: u32,
+    height: u32,
+    seed: (u32, u32),
+    apart: Arc<Vec<u16>>,
+    reach: Arc<OnceLock<Vec<u16>>>,
+}
+
+impl ColourFlood {
+    /// `pixels` (premultiplied RGBA8, `width` x `height`) measured from the pixel at `seed`; None
+    /// when the seed is off the picture.
+    pub fn new(width: u32, height: u32, pixels: &[u8], seed: (u32, u32)) -> Option<ColourFlood> {
+        let (w, h) = (width as usize, height as usize);
+        let (sx, sy) = (seed.0 as usize, seed.1 as usize);
+        if sx >= w || sy >= h || pixels.len() < w * h * 4 {
+            return None;
+        }
+        let i = (sy * w + sx) * 4;
+        let target: [u8; 4] = pixels.get(i..i + 4)?.try_into().ok()?;
+        // each worked out once, in bands side by side
+        let colours = pixels.as_chunks::<4>().0;
+        let mut apart = vec![0u16; w * h];
+        by_bands(&mut apart, w, |first, rows| {
+            for (n, p) in rows.iter_mut().zip(colours.iter().skip(first * w)) {
+                *n = channels_apart(p, &target);
+            }
+        });
+        Some(ColourFlood { width, height, seed, apart: Arc::new(apart), reach: Arc::new(OnceLock::new()) })
+    }
+
+    /// The pixel it is measured from.
+    pub fn seed(&self) -> (u32, u32) {
+        self.seed
+    }
+
+    /// Starts working out each pixel's reach on a thread of its own (not for very large pictures,
+    /// nor if a thread can't start: the selections stay floods). The thread stops if the
+    /// measure is let go first.
+    pub fn work_out_reach(&self) {
+        // two bytes apart and two of reach a pixel, and lists of up to four
+        if !crate::fill::reach_fits(u64::from(self.width) * u64::from(self.height), 8) {
+            return;
+        }
+        let (apart, reach) = (self.apart.clone(), self.reach.clone());
+        let (w, h, seed) = (self.width as usize, self.height as usize, (self.seed.0 as usize, self.seed.1 as usize));
+        let _ = std::thread::Builder::new().name("selection reach".to_owned()).spawn(move || {
+            let wanted = || Arc::strong_count(&reach) > 1;
+            if let Some(found) = crate::fill::reaches(&apart, w, h, seed, APART_MOST + 1, &wanted) {
+                let _ = reach.set(found);
+            }
+        });
+    }
+
+    /// The pixels joined to the seed whose colour is within `threshold` (0..1) of the seed's.
+    pub fn mask(&self, threshold: f32) -> Mask {
+        let cut = threshold_cut(threshold);
+        match self.reach.get() {
+            Some(reach) => {
+                let mut m = Mask::empty(self.width, self.height);
+                by_bands(&mut m.data, self.width as usize, |first, rows| {
+                    let w = self.width as usize;
+                    for (v, &r) in rows.iter_mut().zip(reach.iter().skip(first * w)) {
+                        *v = if r <= cut { 255 } else { 0 };
+                    }
+                });
+                m
+            }
+            None => self
+                .by_scanlines(cut, crate::fill::flood_here_most(self.apart.len()))
+                .unwrap_or_else(|| self.by_runs(cut)),
+        }
+    }
+
+    /// [`ColourFlood::mask`] by a flood on this thread: scanlines from the seed, each span selected
+    /// whole, then the runs above and below it seeded, each row looked along as a slice; none once
+    /// it has selected more than `most` pixels (a large one is quicker on every core,
+    /// [`ColourFlood::by_runs`]).
+    fn by_scanlines(&self, cut: u16, most: usize) -> Option<Mask> {
+        let mut m = Mask::empty(self.width, self.height);
+        let (w, h) = (self.width as usize, self.height as usize);
+        // the pixels near the seed's colour are marked open (1) until the fill reaches them (255)
+        by_bands(&mut m.data, w, |first, rows| {
+            for (n, &d) in rows.iter_mut().zip(self.apart.iter().skip(first * w)) {
+                *n = u8::from(d <= cut);
+            }
+        });
+        let mut stack = vec![(self.seed.0 as usize, self.seed.1 as usize)];
+        let mut filled = 0;
+        while let Some((x, y)) = stack.pop() {
+            let Some(line) = m.data.get_mut(y * w..(y + 1) * w) else { continue };
+            if line.get(x) != Some(&1) {
+                continue;
+            }
+            let l = x - line.get(..x).unwrap_or_default().iter().rev().take_while(|&&v| v == 1).count();
+            let r = x + line.get(x + 1..).unwrap_or_default().iter().take_while(|&&v| v == 1).count();
+            filled += r + 1 - l;
+            if filled > most {
+                return None;
+            }
+            if let Some(span) = line.get_mut(l..=r) {
+                span.fill(255);
+            }
+            for ny in [y.wrapping_sub(1), y + 1] {
+                // off the top (wrapped round) or the bottom: the row's place isn't worked out
+                if ny >= h {
+                    continue;
+                }
+                let Some(next) = m.data.get(ny * w..(ny + 1) * w) else { continue };
+                let Some(under) = next.get(l..=r) else { continue };
+                let mut xi = 0;
+                while let Some(start) = under.get(xi..).and_then(|rest| rest.iter().position(|&v| v == 1)) {
+                    stack.push((l + xi + start, ny));
+                    xi += start;
+                    xi += under.get(xi..).unwrap_or_default().iter().take_while(|&&v| v == 1).count();
+                }
+            }
+        }
+        // near but not joined: not selected
+        by_bands(&mut m.data, w, |_, rows| {
+            for v in rows.iter_mut().filter(|v| **v == 1) {
+                *v = 0;
+            }
+        });
+        Some(m)
+    }
+
+    /// [`ColourFlood::mask`] by a flood, worked out on every core ([`crate::fill::joined`]).
+    fn by_runs(&self, cut: u16) -> Mask {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let seed = (self.seed.0 as usize, self.seed.1 as usize);
+        let data = crate::fill::joined(&self.apart, w, h, seed, cut, |_| 255);
+        Mask { width: self.width, height: self.height, data }
+    }
+}
+
+
+/// Photoshop-style quick selection: brush stamps at `centers` (canvas pixels, radius `radius`)
+/// seed a region that grows out to the edges of what was painted over. A pixel joins when its
+/// colour is within `threshold` (0..1) of a colour sampled under the brush and it is joined to
+/// the brush through such pixels, so a strong colour edge stops the growth; pixels just past
+/// the threshold form a soft fringe instead of a hard stair. The brush discs themselves always
+/// join, as in Photoshop painting over a detail takes it.
+pub fn quick_select(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    centers: &[(f32, f32)],
+    radius: f32,
+    threshold: f32,
+) -> Mask {
+    let (w, h) = (width as usize, height as usize);
+    let mut m = Mask::empty(width, height);
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 || centers.is_empty() {
+        return m;
+    }
+    let colours = pixels.as_chunks::<4>().0;
+    let r = radius.max(0.5);
+    // colours sampled under the brush, kept apart so checking a pixel stays cheap
+    let mut samples: Vec<[u8; 4]> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for &(cx, cy) in centers {
+        let (x0, x1) = (((cx - r).floor().max(0.0)) as usize, ((cx + r).ceil().max(0.0) as usize).min(w));
+        let (y0, y1) = (((cy - r).floor().max(0.0)) as usize, ((cy + r).ceil().max(0.0) as usize).min(h));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                if dx * dx + dy * dy <= r * r {
+                    let i = y * w + x;
+                    if m.data[i] == 0 {
+                        m.data[i] = 255;
+                        stack.push(i);
+                    }
+                }
+            }
+        }
+        let (sx, sy) = (cx.floor() as i64, cy.floor() as i64);
+        if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+            let c = colours[sy as usize * w + sx as usize];
+            if samples.len() < 32 && samples.iter().all(|s| channels_apart(s, &c) > 16) {
+                samples.push(c);
+            }
+        }
+    }
+    if samples.is_empty() {
+        return m;
+    }
+    let cut = threshold_cut(threshold);
+    let fringe = cut + 32;
+    // 1 = looked at and left out (fringe or beyond), so each pixel is measured once
+    let mut seen = vec![0u8; w * h];
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+            if nx >= w || ny >= h {
+                continue;
+            }
+            let j = ny * w + nx;
+            if m.data[j] != 0 || seen[j] != 0 {
+                continue;
+            }
+            seen[j] = 1;
+            let apart = samples.iter().map(|s| channels_apart(&colours[j], s)).min().unwrap_or(u16::MAX);
+            if apart <= cut {
+                m.data[j] = 255;
+                stack.push(j);
+            } else if apart <= fringe {
+                m.data[j] = ((fringe - apart) as u32 * 200 / 32) as u8;
+            }
+        }
+    }
+    m
+}
+
+/// Photoshop-style object selection, lightweight and not AI segmentation: a tap grows from the
+/// seed colour to the nearest strong colour edges; a dragged box treats colours sampled round
+/// the box's border as background, takes the strongest foreground body inside it, grows that
+/// body to its edges and fills its holes. It therefore works when the thing differs in colour
+/// from what surrounds it, and can miss parts that share the background's colour or leak where
+/// an edge is weak — the honest limit of colour/edge region growing.
+pub fn object_select(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    seed: (f32, f32),
+    rect: Option<(f32, f32, f32, f32)>,
+) -> Mask {
+    let (w, h) = (width as usize, height as usize);
+    let mut m = Mask::empty(width, height);
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        return m;
+    }
+    let colours = pixels.as_chunks::<4>().0;
+    let neighbours = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)]
+            .into_iter()
+            .filter(move |&(nx, ny)| nx < w && ny < h)
+            .map(move |(nx, ny)| ny * w + nx)
+    };
+    match rect {
+        Some((x0, y0, x1, y1)) => {
+            let (bx0, bx1) = (
+                (x0.min(x1).floor().max(0.0) as usize).min(w),
+                (x0.max(x1).ceil().max(0.0) as usize).min(w),
+            );
+            let (by0, by1) = (
+                (y0.min(y1).floor().max(0.0) as usize).min(h),
+                (y0.max(y1).ceil().max(0.0) as usize).min(h),
+            );
+            if bx1 <= bx0 || by1 <= by0 {
+                return m;
+            }
+            // background colours round the border, kept apart so measuring stays cheap
+            let mut background: Vec<[u8; 4]> = Vec::new();
+            let mut sample = |c: [u8; 4]| {
+                if background.len() < 48 && background.iter().all(|s| channels_apart(s, &c) > 12) {
+                    background.push(c);
+                }
+            };
+            for x in bx0..bx1 {
+                sample(colours[by0 * w + x]);
+                sample(colours[(by1 - 1) * w + x]);
+            }
+            for y in by0..by1 {
+                sample(colours[y * w + bx0]);
+                sample(colours[y * w + bx1 - 1]);
+            }
+            if background.is_empty() {
+                return m;
+            }
+            let bg_apart = |i: usize| {
+                background.iter().map(|s| channels_apart(&colours[i], s)).min().unwrap_or(u16::MAX)
+            };
+            // the strongest foreground body: connected pixels well away from every border
+            // colour, scored by size with a pull toward the box's centre (the thing boxed is
+            // usually near it; stray foreground at a corner is not)
+            let (cx, cy) = ((bx0 + bx1) as f32 / 2.0, (by0 + by1) as f32 / 2.0);
+            let diag = (((bx1 - bx0) as f32).powi(2) + ((by1 - by0) as f32).powi(2)).sqrt().max(1.0);
+            let mut seen = vec![0u8; w * h];
+            let mut best: Vec<usize> = Vec::new();
+            let mut best_score = 0f32;
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let start = y * w + x;
+                    if seen[start] != 0 || bg_apart(start) <= 48 {
+                        continue;
+                    }
+                    let mut body = Vec::new();
+                    let mut stack = vec![start];
+                    seen[start] = 1;
+                    let mut nearest_centre = f32::MAX;
+                    while let Some(i) = stack.pop() {
+                        body.push(i);
+                        let (px, py) = ((i % w) as f32, (i / w) as f32);
+                        nearest_centre = nearest_centre.min(((px - cx).powi(2) + (py - cy).powi(2)).sqrt());
+                        for j in neighbours(i) {
+                            let (jx, jy) = (j % w, j / w);
+                            if jx >= bx0 && jx < bx1 && jy >= by0 && jy < by1 && seen[j] == 0 && bg_apart(j) > 48 {
+                                seen[j] = 1;
+                                stack.push(j);
+                            }
+                        }
+                    }
+                    let score = body.len() as f32 * (1.25 - (nearest_centre / diag).min(1.0));
+                    if score > best_score {
+                        best_score = score;
+                        best = body;
+                    }
+                }
+            }
+            if best.is_empty() {
+                return m;
+            }
+            // grow the body out to its edges: pixels still clear of the background join fully,
+            // ones nearer it form a soft fringe and do not carry the growth further
+            let mut stack = best;
+            for &i in &stack {
+                m.data[i] = 255;
+            }
+            let mut looked = vec![0u8; w * h];
+            while let Some(i) = stack.pop() {
+                for j in neighbours(i) {
+                    let (jx, jy) = (j % w, j / w);
+                    if jx < bx0 || jx >= bx1 || jy < by0 || jy >= by1 || m.data[j] != 0 || looked[j] != 0 {
+                        continue;
+                    }
+                    looked[j] = 1;
+                    let apart = bg_apart(j);
+                    if apart > 36 {
+                        m.data[j] = 255;
+                        stack.push(j);
+                    } else if apart > 16 {
+                        m.data[j] = ((apart - 16) * 200 / 20) as u8;
+                    }
+                }
+            }
+            fill_holes(&mut m, (bx0, by0, bx1, by1));
+            m
+        }
+        None => {
+            let (sx, sy) = (seed.0.floor() as i64, seed.1.floor() as i64);
+            if sx < 0 || sy < 0 || sx as usize >= w || sy as usize >= h {
+                return m;
+            }
+            let (sx, sy) = (sx as usize, sy as usize);
+            // the colours round the tap, kept apart
+            let mut samples: Vec<[u8; 4]> = Vec::new();
+            for y in sy.saturating_sub(2)..=(sy + 2).min(h - 1) {
+                for x in sx.saturating_sub(2)..=(sx + 2).min(w - 1) {
+                    let c = colours[y * w + x];
+                    if samples.len() < 16 && samples.iter().all(|s| channels_apart(s, &c) > 12) {
+                        samples.push(c);
+                    }
+                }
+            }
+            let seed_apart =
+                |i: usize| samples.iter().map(|s| channels_apart(&colours[i], s)).min().unwrap_or(u16::MAX);
+            let start = sy * w + sx;
+            m.data[start] = 255;
+            let mut stack = vec![start];
+            let mut looked = vec![0u8; w * h];
+            while let Some(i) = stack.pop() {
+                for j in neighbours(i) {
+                    if m.data[j] != 0 || looked[j] != 0 {
+                        continue;
+                    }
+                    looked[j] = 1;
+                    let apart = seed_apart(j);
+                    // a gentle colour slope inside the thing is crossed; a strong edge is not
+                    let local = channels_apart(&colours[j], &colours[i]);
+                    if apart <= 72 || (local <= 20 && apart <= 112) {
+                        m.data[j] = if apart <= 88 { 255 } else { ((112 - apart) * 200 / 24) as u8 };
+                        if apart <= 96 {
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+            if let Some([bx, by, bw, bh]) = m.bounds() {
+                let bounds = (
+                    (bx as usize).saturating_sub(1),
+                    (by as usize).saturating_sub(1),
+                    ((bx + bw) as usize + 1).min(w),
+                    ((by + bh) as usize + 1).min(h),
+                );
+                fill_holes(&mut m, bounds);
+            }
+            m
+        }
+    }
+}
+
+/// Holes wholly inside what `m` takes within `bounds` (x0, y0, x1, y1) are taken too: the
+/// background is flooded in from the bounds' border through untaken pixels, and whatever it
+/// cannot reach is inside the thing.
+fn fill_holes(m: &mut Mask, bounds: (usize, usize, usize, usize)) {
+    let w = m.width as usize;
+    let (x0, y0, x1, y1) = bounds;
+    if x1 <= x0 || y1 <= y0 || w == 0 {
+        return;
+    }
+    let mut outside = vec![0u8; m.data.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut seed_outside = |i: usize, stack: &mut Vec<usize>| {
+        if m.data[i] == 0 && outside[i] == 0 {
+            outside[i] = 1;
+            stack.push(i);
+        }
+    };
+    for x in x0..x1 {
+        seed_outside(y0 * w + x, &mut stack);
+        seed_outside((y1 - 1) * w + x, &mut stack);
+    }
+    for y in y0..y1 {
+        seed_outside(y * w + x0, &mut stack);
+        seed_outside(y * w + x1 - 1, &mut stack);
+    }
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+            if nx < x0 || nx >= x1 || ny < y0 || ny >= y1 {
+                continue;
+            }
+            let j = ny * w + nx;
+            if m.data[j] == 0 && outside[j] == 0 {
+                outside[j] = 1;
+                stack.push(j);
+            }
+        }
+    }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = y * w + x;
+            if m.data[i] == 0 && outside[i] == 0 {
+                m.data[i] = 255;
+            }
+        }
+    }
+}
+
+impl Mask {
+    /// How much is selected at canvas point `p`, between pixel centres.
+    fn sample(&self, p: Vec2) -> f32 {
+        let (x, y) = (p.x - 0.5, p.y - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let at = |xi: f32, yi: f32| -> f32 {
+            if xi < 0.0 || yi < 0.0 || xi >= self.width as f32 || yi >= self.height as f32 {
+                return 0.0;
+            }
+            let i = yi as usize * self.width as usize + xi as usize;
+            f32::from(self.data.get(i).copied().unwrap_or(0)) / 255.0
+        };
+        let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1.0, y0) * fx;
+        let bottom = at(x0, y0 + 1.0) * (1.0 - fx) + at(x0 + 1.0, y0 + 1.0) * fx;
+        top * (1.0 - fy) + bottom * fy
+    }
+
+    /// The selection moved as content is: each pixel takes what `to_source` (a pixel centre to
+    /// where it came from) finds there.
+    pub fn moved(&self, to_source: impl Fn(Vec2) -> Option<Vec2> + Sync) -> Mask {
+        let mut out = Mask::empty(self.width, self.height);
+        let Some([bx, by, bw, bh]) = self.bounds() else { return out };
+        // a point finds nothing where both pixels it reads across (or down) are outside the
+        // rectangle the mask takes
+        let (left, right) = (bx as f32 - 1.0, (bx + bw) as f32);
+        let (top, bottom) = (by as f32 - 1.0, (by + bh) as f32);
+        let w = self.width as usize;
+        by_bands(&mut out.data, w, |first, rows| {
+            for (y, row) in (first..).zip(rows.chunks_exact_mut(w)) {
+                for (x, v) in row.iter_mut().enumerate() {
+                    let Some(s) = to_source(Vec2::new(x as f32 + 0.5, y as f32 + 0.5)) else { continue };
+                    let (sx, sy) = (s.x - 0.5, s.y - 0.5);
+                    if sx >= left && sx < right && sy >= top && sy < bottom {
+                        *v = to_byte(self.sample(s));
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// The selection moved through a mesh of triangles, three corners each of (where it goes,
+    /// where it came from) in pixels, as a warp moves content.
+    pub fn warped(&self, triangles: &[[f32; 4]]) -> Mask {
+        let mut out = Mask::empty(self.width, self.height);
+        let w = self.width as usize;
+        // each band of rows takes the parts of the triangles that fall on it
+        by_bands(&mut out.data, w, |first, rows| {
+            let last = first + rows.len() / w.max(1);
+            for &[a, b, c] in triangles.as_chunks::<3>().0 {
+                let (pa, pb, pc) = (Vec2::new(a[0], a[1]), Vec2::new(b[0], b[1]), Vec2::new(c[0], c[1]));
+                let area = (pb.x - pa.x) * (pc.y - pa.y) - (pc.x - pa.x) * (pb.y - pa.y);
+                if area.abs() < 1e-9 {
+                    continue;
+                }
+                let (lo_x, hi_x) = (
+                    pa.x.min(pb.x).min(pc.x).floor().max(0.0) as usize,
+                    (pa.x.max(pb.x).max(pc.x).ceil().max(0.0) as usize).min(w),
+                );
+                let (lo_y, hi_y) = (
+                    (pa.y.min(pb.y).min(pc.y).floor().max(0.0) as usize).max(first),
+                    (pa.y.max(pb.y).max(pc.y).ceil().max(0.0) as usize).min(last),
+                );
+                for y in lo_y..hi_y {
+                    for x in lo_x..hi_x {
+                        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                        // where p falls in the triangle, as weights of its corners
+                        let wb = ((p.x - pa.x) * (pc.y - pa.y) - (pc.x - pa.x) * (p.y - pa.y)) / area;
+                        let wc = ((pb.x - pa.x) * (p.y - pa.y) - (p.x - pa.x) * (pb.y - pa.y)) / area;
+                        let wa = 1.0 - wb - wc;
+                        if wa < -1e-4 || wb < -1e-4 || wc < -1e-4 {
+                            continue;
+                        }
+                        let s = Vec2::new(a[2] * wa + b[2] * wb + c[2] * wc, a[3] * wa + b[3] * wb + c[3] * wc);
+                        if let Some(v) = rows.get_mut((y - first) * w + x) {
+                            *v = (*v).max(to_byte(self.sample(s)));
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+}
+
+/// The Gaussian's sigma (canvas pixels) for a blur `amount` (0..1), as feathering and the Gaussian
+/// blur use it: it widens faster than the amount, from a fraction of a pixel to about 680.
+pub fn feather_radius(amount: f32) -> f32 {
+    let a = amount.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return 0.0;
+    }
+    let taps = ((a.sqrt() * 63.0).floor() + 1.0).min(64.0);
+    let scale = (a * 32.0).floor().max(1.0);
+    taps / 3.0 * scale
+}
+
+fn to_byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Adds `amount` × the covered part of each pixel between `x0` and `x1` to `row`; the first and
+/// last pixels it may have added to (none if it added nothing).
+fn add_span(row: &mut [f32], x0: f32, x1: f32, amount: f32) -> Option<(usize, usize)> {
+    let n = row.len().saturating_sub(1) as f32;
+    let (x0, x1) = (x0.clamp(0.0, n), x1.clamp(0.0, n));
+    if x1 <= x0 {
+        return None;
+    }
+    let (first, last) = (x0.floor() as usize, x1.floor() as usize);
+    if first == last {
+        if let Some(c) = row.get_mut(first) {
+            *c += (x1 - x0) * amount;
+        }
+        return Some((first, last));
+    }
+    if let Some(c) = row.get_mut(first) {
+        *c += (first as f32 + 1.0 - x0) * amount;
+    }
+    for c in row.iter_mut().take(last).skip(first + 1) {
+        *c += amount;
+    }
+    if let Some(c) = row.get_mut(last) {
+        *c += (x1 - last as f32) * amount;
+    }
+    Some((first, last))
+}
+
+/// Where the first byte of `bytes` that isn't 0 is, if one is: gone through a word at a time.
+pub fn first_set(bytes: &[u8]) -> Option<usize> {
+    let (words, rest) = bytes.as_chunks::<8>();
+    match words.iter().position(|w| u64::from_ne_bytes(*w) != 0) {
+        Some(k) => words.get(k)?.iter().position(|&b| b != 0).map(|i| 8 * k + i),
+        None => rest.iter().position(|&b| b != 0).map(|i| 8 * words.len() + i),
+    }
+}
+
+/// Where the last byte of `bytes` that isn't 0 is, if one is: gone through a word at a time.
+pub fn last_set(bytes: &[u8]) -> Option<usize> {
+    let (head, words) = bytes.as_rchunks::<8>();
+    match words.iter().rposition(|w| u64::from_ne_bytes(*w) != 0) {
+        Some(k) => words.get(k)?.iter().rposition(|&b| b != 0).map(|i| head.len() + 8 * k + i),
+        None => head.iter().rposition(|&b| b != 0),
+    }
+}
+
+/// How many columns [`blur_columns_into`] takes at a time: a strip the height of a big canvas
+/// stays in a core's cache.
+const STRIP: usize = 64;
+
+/// Three box blurs `2r + 1` tall down `values`' columns (`w` by `h`; the top and bottom rows
+/// repeated past them), rounded into `out`: the columns in bands, one to a core, each band a
+/// strip at a time, so each blur works on what is in the cache.
+fn blur_columns_into(values: &[f32], out: &mut [u8], w: usize, h: usize, r: usize) {
+    let part = w.div_ceil(cores());
+    // each band's columns: its piece of every row
+    let mut bands: Vec<Vec<&mut [u8]>> = (0..w.div_ceil(part)).map(|_| Vec::with_capacity(h)).collect();
+    for line in out.chunks_mut(w).take(h) {
+        for (band, piece) in bands.iter_mut().zip(line.chunks_mut(part)) {
+            band.push(piece);
+        }
+    }
+    std::thread::scope(|scope| {
+        for (k, mut pieces) in bands.into_iter().enumerate() {
+            crate::par::beside(scope, move || {
+                let (from, to) = (k * part, (k * part + part).min(w));
+                let (mut strip, mut blurred, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+                for x0 in (from..to).step_by(STRIP) {
+                    let x1 = (x0 + STRIP).min(to);
+                    strip.clear();
+                    for y in 0..h {
+                        strip.extend_from_slice(values.get(y * w + x0..y * w + x1).unwrap_or_default());
+                    }
+                    for _ in 0..3 {
+                        blur_strip(&strip, &mut blurred, &mut sums, x1 - x0, h, r);
+                        std::mem::swap(&mut strip, &mut blurred);
+                    }
+                    for (piece, row) in pieces.iter_mut().zip(strip.chunks(x1 - x0)) {
+                        let to = piece.get_mut(x0 - from..x1 - from).unwrap_or_default();
+                        for (o, v) in to.iter_mut().zip(row) {
+                            *o = v.round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// One box blur `2r + 1` tall down `src`, a strip `sw` wide and `h` tall (its rows one after
+/// another), into `dst`: the columns' running sums side by side, kept in `sums`.
+fn blur_strip(src: &[f32], dst: &mut Vec<f32>, sums: &mut Vec<f32>, sw: usize, h: usize, r: usize) {
+    dst.clear();
+    dst.resize(src.len(), 0.0);
+    sums.clear();
+    sums.resize(sw, 0.0);
+    let row = |i: isize| src.get(i.clamp(0, h as isize - 1) as usize * sw..).and_then(|s| s.get(..sw)).unwrap_or(&[]);
+    let span = (2 * r + 1) as f32;
+    for d in -(r as isize)..=r as isize {
+        for (s, v) in sums.iter_mut().zip(row(d)) {
+            *s += v;
+        }
+    }
+    for (i, out) in (0isize..).zip(dst.chunks_mut(sw.max(1))) {
+        for (o, s) in out.iter_mut().zip(sums.iter()) {
+            *o = s / span;
+        }
+        let (add, drop) = (row(i + r as isize + 1), row(i - r as isize));
+        for ((s, a), d) in sums.iter_mut().zip(add).zip(drop) {
+            *s += a - d;
+        }
+    }
+}
+
+/// `f(first row, its rows)` over bands of `data`'s rows (`width` values each), side by side.
+fn by_bands<T: Send>(data: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let width = width.max(1);
+    let band = (data.len() / width).div_ceil(cores()).max(1);
+    std::thread::scope(|scope| {
+        for (k, rows) in data.chunks_mut(band * width).enumerate() {
+            let f = &f;
+            crate::par::beside(scope, move || f(k * band, rows));
+        }
+    });
+}
+
+/// A box blur `2r + 1` wide along `row` (its ends repeated past them), with `line` to work in.
+fn blur_row(row: &mut [f32], r: usize, line: &mut Vec<f32>) {
+    // the row with its ends repeated `r` (and `r` + 1) further out, so the window never needs
+    // bringing back inside it
+    let (Some(&first), Some(&last)) = (row.first(), row.last()) else { return };
+    line.clear();
+    line.extend(std::iter::repeat_n(first, r));
+    line.extend_from_slice(row);
+    line.extend(std::iter::repeat_n(last, r + 1));
+    let span = (2 * r + 1) as f32;
+    let mut sum: f32 = line.get(..=2 * r).unwrap_or(&[]).iter().sum();
+    let ahead = line.get(2 * r + 1..).unwrap_or(&[]);
+    for ((v, a), d) in row.iter_mut().zip(ahead).zip(line.iter()) {
+        *v = sum / span;
+        sum += a - d;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`Mask::polygon`] as it was: every column of each row it reaches worked out.
+    fn polygon_every_column(width: u32, height: u32, points: &[Vec2]) -> Mask {
+        let mut m = Mask::empty(width, height);
+        let w = width as usize;
+        let edges: Vec<(Vec2, Vec2)> =
+            points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (*a, *b)).collect();
+        let (lo, hi) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        let (y_lo, y_hi) = (lo.max(0.0) as usize, (hi.max(0.0).ceil() as usize).min(height as usize));
+        let mut coverage = vec![0.0f32; w + 1];
+        for y in y_lo..y_hi {
+            coverage.iter_mut().for_each(|c| *c = 0.0);
+            for sub in 0..POLYGON_ROWS {
+                let sy = y as f32 + (sub as f32 + 0.5) / POLYGON_ROWS as f32;
+                let mut crossings: Vec<(f32, i32)> = edges
+                    .iter()
+                    .filter(|(a, b)| (a.y <= sy) != (b.y <= sy))
+                    .map(|(a, b)| (a.x + (sy - a.y) / (b.y - a.y) * (b.x - a.x), if b.y > a.y { 1 } else { -1 }))
+                    .collect();
+                crossings.sort_by(|p, q| p.0.total_cmp(&q.0));
+                let mut winding = 0;
+                for pair in crossings.windows(2) {
+                    let [(x0, d), (x1, _)] = pair else { continue };
+                    winding += d;
+                    if winding != 0 {
+                        add_span(&mut coverage, *x0, *x1, 1.0 / POLYGON_ROWS as f32);
+                    }
+                }
+            }
+            for (v, c) in m.data[y * w..(y + 1) * w].iter_mut().zip(&coverage) {
+                *v = to_byte(*c);
+            }
+        }
+        m
+    }
+
+    /// A polygon's selection works out only the columns each row's spans reach (a small shape on a
+    /// large canvas went over every column of every row it reached), and comes out byte for byte
+    /// as when it went over all of them: ellipses, a star crossing itself, shapes past the canvas's
+    /// edges and on its last column. Printed: a small ellipse on a 4096 square canvas both ways.
+    #[test]
+    fn a_polygon_works_out_only_the_columns_it_reaches_and_comes_out_the_same() {
+        let ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| -> Vec<Vec2> {
+            (0..128)
+                .map(|i| {
+                    let t = i as f32 / 128.0 * std::f32::consts::TAU;
+                    Vec2::new(cx + rx * t.cos(), cy + ry * t.sin())
+                })
+                .collect()
+        };
+        let star: Vec<Vec2> = (0..5)
+            .map(|i| {
+                let t = i as f32 * 4.0 / 5.0 * std::f32::consts::PI;
+                Vec2::new(150.0 + 120.0 * t.sin(), 150.0 - 120.0 * t.cos())
+            })
+            .collect();
+        let shapes = [
+            (300, 300, ellipse(150.0, 150.0, 100.3, 60.7)),
+            (300, 300, ellipse(10.0, 290.0, 80.0, 80.0)),
+            (300, 300, star),
+            (
+                257,
+                131,
+                vec![Vec2::new(-20.5, 3.2), Vec2::new(256.9, 0.4), Vec2::new(250.0, 140.0), Vec2::new(40.0, 99.9)],
+            ),
+            (64, 64, vec![Vec2::new(63.2, 0.0), Vec2::new(64.0, 64.0), Vec2::new(62.7, 30.0)]),
+        ];
+        for (w, h, points) in &shapes {
+            assert_eq!(Mask::polygon(*w, *h, points), polygon_every_column(*w, *h, points), "{points:?}");
+        }
+        let small = ellipse(2000.0, 2000.0, 300.0, 200.0);
+        let t = std::time::Instant::now();
+        let now = Mask::polygon(4096, 4096, &small);
+        let quick = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        let was = polygon_every_column(4096, 4096, &small);
+        let every = t.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "a small ellipse on a 4096 square canvas: {quick:.1} ms now, {every:.1} ms going over every column (on one thread)"
+        );
+        assert_eq!(now, was);
+    }
+
+    /// The first and last byte set, found a word at a time, are where looking byte by byte finds
+    /// them, wherever they fall within or beside a word.
+    #[test]
+    fn the_first_and_last_byte_set_are_found_a_word_at_a_time() {
+        for len in [0usize, 1, 7, 8, 9, 16, 31, 64, 4097] {
+            for at in [0usize, 1, 6, 7, 8, 13, 15, 16, 63, 4000, 4096] {
+                if at >= len.max(1) && len > 0 {
+                    continue;
+                }
+                let mut bytes = vec![0u8; len];
+                assert_eq!((first_set(&bytes), last_set(&bytes)), (None, None));
+                if len == 0 {
+                    continue;
+                }
+                bytes[at] = 3;
+                assert_eq!((first_set(&bytes), last_set(&bytes)), (Some(at), Some(at)), "{len} {at}");
+                bytes[len - 1] = 1;
+                bytes[0] = 1;
+                assert_eq!((first_set(&bytes), last_set(&bytes)), (Some(0), Some(len - 1)));
+            }
+        }
+        let mut m = Mask::empty(50, 3);
+        assert!(m.is_empty());
+        m.data[149] = 1;
+        assert!(!m.is_empty());
+        assert_eq!(m.bounds(), Some([49, 2, 1, 1]));
+    }
+
+    /// An automatic selection the plain way: the pixels joined to the seed through pixels whose
+    /// colour, the four channels' differences added up, is within the threshold.
+    fn selected(w: usize, h: usize, pixels: &[u8], seed: (usize, usize), threshold: f32) -> Vec<u8> {
+        let limit = (threshold.clamp(0.0, 1.0) * 255.0).floor();
+        let i = (seed.1 * w + seed.0) * 4;
+        let target = [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
+        let near = |j: usize| {
+            let p = &pixels[j * 4..j * 4 + 4];
+            let apart = p.iter().zip(&target).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            f32::from(apart) <= limit
+        };
+        let mut m = vec![0u8; w * h];
+        let mut stack = vec![seed];
+        while let Some((x, y)) = stack.pop() {
+            let j = y * w + x;
+            if m[j] != 0 || !near(j) {
+                continue;
+            }
+            m[j] = 255;
+            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                if nx < w && ny < h {
+                    stack.push((nx, ny));
+                }
+            }
+        }
+        m
+    }
+
+    /// What measuring a 4K picture from a seed costs, in bands side by side against one thread:
+    /// run on a device with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn colour_flood_cost() {
+        let (w, h) = (3840u32, 2160u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i % 7) as u8, 90, 255]).collect();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            std::hint::black_box(ColourFlood::new(w, h, &px, (100, 100)));
+            let bands = start.elapsed().as_secs_f64() * 1000.0;
+            let start = std::time::Instant::now();
+            let target = [100u8, 2, 90, 255];
+            let one: Vec<u16> = px.as_chunks::<4>().0.iter().map(|p| channels_apart(p, &target)).collect();
+            std::hint::black_box(one);
+            println!("measured in bands {bands:.1} ms, on one thread {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    #[test]
+    fn an_automatic_selection_by_reach_or_flood_selects_what_a_plain_flood_does() {
+        for seed in 0u32..40 {
+            let mut state = seed;
+            let mut next = |n: u32| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) % n.max(1)
+            };
+            let (w, h) = (8 + next(40), 8 + next(30));
+            let colours: Vec<[u8; 4]> =
+                (0..4).map(|_| [next(256) as u8, next(256) as u8, next(256) as u8, next(256) as u8]).collect();
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for p in px.chunks_mut(4) {
+                let c = colours[next(4) as usize];
+                p.copy_from_slice(&c.map(|v| v.saturating_add(next(24) as u8)));
+            }
+            let start = (next(w), next(h));
+            let flood = ColourFlood::new(w, h, &px, start).unwrap();
+            let top = APART_MOST + 1;
+            let at = (start.0 as usize, start.1 as usize);
+            let reach = crate::fill::reaches(&flood.apart, w as usize, h as usize, at, top, &|| true).unwrap();
+            let _ = flood.reach.set(reach);
+            for threshold in [0.0f32, 0.05, 0.1, 0.3, 0.5, 0.9, 1.0] {
+                let plain = selected(w as usize, h as usize, &px, (start.0 as usize, start.1 as usize), threshold);
+                let cut = threshold_cut(threshold);
+                assert_eq!(flood.by_runs(cut).data, plain, "seed {seed} threshold {threshold}");
+                let here = flood.by_scanlines(cut, usize::MAX).map(|m| m.data);
+                assert_eq!(here, Some(plain.clone()), "seed {seed} threshold {threshold}");
+                assert_eq!(flood.mask(threshold).data, plain, "seed {seed} threshold {threshold}");
+            }
+        }
+    }
+
+    /// How long feathering a 4K selection takes at a few amounts: run on a device with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn feather_cost() {
+        let (w, h) = (3840u32, 2160u32);
+        let mut m = Mask::empty(w, h);
+        for y in 200..1900 {
+            for x in 300..3500 {
+                m.data[(y * w + x) as usize] = 255;
+            }
+        }
+        let mut room = Vec::new();
+        for amount in [0.02f32, 0.1, 0.3, 0.6, 1.0] {
+            let (mut each, mut kept) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let mut c = m.clone();
+                let start = std::time::Instant::now();
+                c.feather(feather_radius(amount));
+                each.push(start.elapsed().as_secs_f64() * 1000.0);
+                let mut c = m.clone();
+                let start = std::time::Instant::now();
+                c.feather_in(feather_radius(amount), &mut room);
+                kept.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            each.sort_by(f64::total_cmp);
+            kept.sort_by(f64::total_cmp);
+            println!(
+                "feather {amount} (radius {}): {:.1} ms, its room kept {:.1} ms",
+                feather_radius(amount),
+                each[2],
+                kept[2]
+            );
+        }
+    }
+
+    /// How long an automatic selection over most of a 4K layer takes: run on a device with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn by_colour_cost() {
+        let (w, h) = (3840u32, 2160u32);
+        // a soft gradient with a darker blob, so the threshold decides how far it spreads
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for (i, p) in px.chunks_mut(4).enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            let v = (100 + x * 60 / w + y * 40 / h) as u8;
+            let blob = (x as i32 - 1900).pow(2) + (y as i32 - 1000).pow(2) < 400 * 400;
+            p.copy_from_slice(&if blob { [30, 30, 40, 255] } else { [v, v, v, 255] });
+        }
+        for threshold in [0.05f32, 0.2, 0.5] {
+            let mut each = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let m = Mask::by_colour(w, h, &px, (100, 100), threshold);
+                each.push(start.elapsed().as_secs_f64() * 1000.0);
+                std::hint::black_box(m);
+            }
+            each.sort_by(f64::total_cmp);
+            println!("by colour {threshold}: {:.1} ms (fastest {:.1})", each[2], each[0]);
+        }
+    }
+
+    #[test]
+    fn feathering_around_the_selection_alone_matches_feathering_it_all() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (w, h, at, radius) in
+            [(400u32, 300u32, (150u32, 120u32), 6.0f32), (500, 400, (2, 380), 11.0), (300, 300, (100, 100), 40.0)]
+        {
+            let mut m = Mask::empty(w, h);
+            // a blotch of random coverage, and a few lone pixels near it
+            for y in at.1..(at.1 + 40).min(h) {
+                for x in at.0..(at.0 + 60).min(w) {
+                    m.data[(y * w + x) as usize] = (next() % 256) as u8;
+                }
+            }
+            let mut whole = m.clone();
+            whole.feather_all(radius.round() as usize, &mut Vec::new());
+            m.feather(radius);
+            assert!(m.data == whole.data, "{w}x{h} at {at:?} radius {radius}");
+        }
+    }
+
+    #[test]
+    fn a_colour_selection_joins_sides_not_corners() {
+        // W white, B black: the top left white touches the rest only at a corner
+        let rows = ["WBWWW", "BWWBW", "WWBBW", "WWWWW"];
+        let px: Vec<u8> = rows
+            .iter()
+            .flat_map(|r| r.bytes())
+            .flat_map(|c| if c == b'W' { [255, 255, 255, 255] } else { [0, 0, 0, 255] })
+            .collect();
+        let count = |m: &Mask| m.data.iter().filter(|&&v| v == 255).count();
+        assert_eq!(count(&Mask::by_colour(5, 4, &px, (0, 0), 0.0)), 1);
+        // the rest of the white, round the black on both sides and below it
+        let m = Mask::by_colour(5, 4, &px, (2, 0), 0.0);
+        assert_eq!(count(&m), 14);
+        assert_eq!(m.data.first(), Some(&0));
+        assert_eq!(m.data.get(2 * 5), Some(&255));
+    }
+
+    #[test]
+    fn bounds_hold_what_a_mask_takes() {
+        let mut m = Mask::empty(10, 8);
+        assert_eq!(m.bounds(), None);
+        if let Some(v) = m.data.get_mut(3 * 10 + 2) {
+            *v = 9;
+        }
+        if let Some(v) = m.data.get_mut(5 * 10 + 7) {
+            *v = 255;
+        }
+        assert_eq!(m.bounds(), Some([2, 3, 6, 3]));
+    }
+
+
+    #[test]
+    fn quick_selection_grows_to_the_edge_and_stops_there() {
+        // a red square on blue; painting a small brush inside the red takes the whole square
+        let (w, h) = (40u32, 40u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (10..30).contains(&x) && (10..30).contains(&y) { [220, 40, 40, 255] } else { [40, 40, 220, 255] };
+                px[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize].copy_from_slice(&c);
+            }
+        }
+        let m = quick_select(w, h, &px, &[(20.0, 20.0)], 3.0, 0.24);
+        assert_eq!(at(&m, 11, 11), 255, "grew past the brush to the square's corner");
+        assert_eq!(at(&m, 29, 29), 255);
+        assert_eq!(at(&m, 5, 5), 0, "the blue edge stopped it");
+        assert_eq!(at(&m, 35, 20), 0);
+        // a bigger brush painted across the edge takes what it paints, as Photoshop does
+        let m = quick_select(w, h, &px, &[(32.0, 20.0)], 4.0, 0.24);
+        assert_eq!(at(&m, 34, 20), 255, "the brush disc itself joins");
+        assert_eq!(at(&m, 20, 20), 0, "the red it did not paint stays out");
+    }
+
+    #[test]
+    fn object_selection_box_and_tap_find_the_thing_and_fill_its_hole() {
+        // a red ring (blue hole) on blue: boxed, the ring and its hole are taken, the
+        // background inside the box is not; tapped on the ring, the same
+        let (w, h) = (60u32, 60u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let ring = (15..45).contains(&x) && (15..45).contains(&y)
+                    && !((25..35).contains(&x) && (25..35).contains(&y));
+                let c = if ring { [220, 40, 40, 255] } else { [40, 40, 220, 255] };
+                px[((y * w + x) * 4) as usize..((y * w + x) * 4 + 4) as usize].copy_from_slice(&c);
+            }
+        }
+        let boxed = object_select(w, h, &px, (30.0, 30.0), Some((8.0, 8.0, 52.0, 52.0)));
+        assert_eq!(at(&boxed, 16, 16), 255, "the ring's corner");
+        assert_eq!(at(&boxed, 30, 30), 255, "the hole is filled");
+        assert_eq!(at(&boxed, 10, 10), 0, "background inside the box stays out");
+        assert_eq!(at(&boxed, 55, 30), 0, "outside the box stays out");
+        let tapped = object_select(w, h, &px, (20.0, 20.0), None);
+        assert_eq!(at(&tapped, 44, 44), 255, "grew round the ring");
+        assert_eq!(at(&tapped, 30, 30), 255, "the hole is filled");
+        assert_eq!(at(&tapped, 5, 5), 0, "the blue edge stopped it");
+    }
+
+    fn at(m: &Mask, x: u32, y: u32) -> u8 {
+        m.data[(y * m.width + x) as usize]
+    }
+
+    #[test]
+    fn a_rectangle_covers_its_pixels_and_part_of_its_edges() {
+        let m = Mask::rect(10, 10, Vec2::new(7.5, 8.0), Vec2::new(2.0, 2.0));
+        assert_eq!(at(&m, 2, 2), 255);
+        assert_eq!(at(&m, 7, 5), 128);
+        assert_eq!(at(&m, 8, 5), 0);
+        assert_eq!(at(&m, 1, 1), 0);
+        assert!(!m.is_empty());
+        assert!(Mask::empty(4, 4).is_empty());
+    }
+
+    #[test]
+    fn an_ellipse_is_round_with_soft_edges() {
+        let m = Mask::ellipse(40, 40, Vec2::new(0.5, 0.5), Vec2::new(39.5, 19.5));
+        assert_eq!(at(&m, 20, 10), 255);
+        assert_eq!(at(&m, 1, 1), 0);
+        assert_eq!(at(&m, 20, 25), 0);
+        // the pixel the end of the long axis runs through is about half covered
+        let edge = at(&m, 39, 9);
+        assert!(edge > 40 && edge < 220, "{edge}");
+    }
+
+    #[test]
+    fn a_polygon_fills_by_the_non_zero_rule() {
+        let tri = [Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)];
+        let m = Mask::polygon(12, 12, &tri);
+        assert_eq!(at(&m, 1, 1), 255);
+        assert_eq!(at(&m, 8, 8), 0);
+        // a pixel the diagonal cuts in half
+        let half = at(&m, 4, 5);
+        assert!((100..=155).contains(&half), "{half}");
+        // a square traced twice the same way stays filled
+        let sq = [Vec2::new(2.0, 2.0), Vec2::new(8.0, 2.0), Vec2::new(8.0, 8.0), Vec2::new(2.0, 8.0)];
+        let twice: Vec<Vec2> = sq.iter().chain(&sq).copied().collect();
+        assert_eq!(at(&Mask::polygon(12, 12, &twice), 5, 5), 255);
+        assert!(Mask::polygon(12, 12, &tri[..2]).is_empty());
+    }
+
+    #[test]
+    fn adding_removing_inverting_and_feathering() {
+        let mut m = Mask::rect(20, 20, Vec2::new(0.0, 0.0), Vec2::new(10.0, 20.0));
+        m.combine(&Mask::rect(20, 20, Vec2::new(10.0, 0.0), Vec2::new(15.0, 20.0)), Combine::Add);
+        assert_eq!(at(&m, 12, 5), 255);
+        m.combine(&Mask::rect(20, 20, Vec2::new(0.0, 0.0), Vec2::new(20.0, 5.0)), Combine::Remove);
+        assert_eq!(at(&m, 2, 2), 0);
+        assert_eq!(at(&m, 2, 7), 255);
+        m.invert();
+        assert_eq!(at(&m, 2, 2), 255);
+        assert_eq!(at(&m, 2, 7), 0);
+        let mut f = Mask::rect(40, 40, Vec2::new(10.0, 10.0), Vec2::new(30.0, 30.0));
+        f.feather(3.0);
+        assert_eq!(at(&f, 20, 20), 255);
+        let edge = at(&f, 10, 20);
+        assert!(edge > 60 && edge < 200, "{edge}");
+        assert!(at(&f, 6, 20) < at(&f, 10, 20));
+    }
+
+    #[test]
+    fn a_selection_moves_with_its_content() {
+        let m = Mask::rect(20, 20, Vec2::new(0.0, 0.0), Vec2::new(5.0, 5.0));
+        // 10 right: each pixel looks 10 left
+        let moved = m.moved(|p| Some(p - Vec2::new(10.0, 0.0)));
+        assert_eq!(at(&moved, 12, 2), 255);
+        assert_eq!(at(&moved, 2, 2), 0);
+        // the same through two triangles
+        let c = |x: f32, y: f32| [x + 10.0, y, x, y];
+        let mesh = [c(0.0, 0.0), c(20.0, 0.0), c(20.0, 20.0), c(0.0, 0.0), c(20.0, 20.0), c(0.0, 20.0)];
+        let warped = m.warped(&mesh);
+        assert_eq!(at(&warped, 12, 2), 255);
+        assert_eq!(at(&warped, 2, 2), 0);
+    }
+
+    #[test]
+    fn the_feather_widens_with_its_amount() {
+        assert_eq!(feather_radius(0.0), 0.0);
+        assert!((feather_radius(0.52) - 245.3).abs() < 0.5, "{}", feather_radius(0.52));
+        assert!(feather_radius(0.1) < feather_radius(0.2) && feather_radius(1.0) > 650.0);
+    }
+
+    #[test]
+    fn colour_selection_floods_what_matches_and_is_joined() {
+        // a 6 × 1 strip: red, red, blue, red, red, red
+        let red = [255u8, 0, 0, 255];
+        let blue = [0u8, 0, 255, 255];
+        let px: Vec<u8> = [red, red, blue, red, red, red].concat();
+        let m = Mask::by_colour(6, 1, &px, (0, 0), 0.1);
+        assert_eq!(m.data, vec![255, 255, 0, 0, 0, 0]);
+        let all = Mask::by_colour(6, 1, &px, (0, 0), 1.0);
+        assert!(all.data.iter().all(|&v| v == 255));
+        assert!(Mask::by_colour(6, 1, &px, (9, 0), 0.5).is_empty());
+    }
+
+    /// #480: a ring of black ink at more than half cover all round (grainy: 140 to 255, as a firm
+    /// pencil's line) holds an automatic selection at a half, measured by the most different channel
+    /// (the selection's threshold a share of a channel's range, as ColorDrop's); a slit in it under
+    /// half cover lets it through at a half, not at a quarter. Added up against twice a channel's
+    /// range (as before), black of any cover was within a half of clear: nothing held it.
+    #[test]
+    fn a_grainy_line_over_half_cover_holds_an_automatic_selection() {
+        let side = 64u32;
+        let ring = |slit: Option<u8>| -> Vec<u8> {
+            let mut px = vec![0u8; (side * side * 4) as usize];
+            let mut state = 7u32;
+            for y in 0..side {
+                for x in 0..side {
+                    let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                    if (18.0..23.0).contains(&d) {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let grain = 140 + ((state >> 8) % 116) as u8;
+                        let a = match slit {
+                            Some(a) if (31..34).contains(&x) && y < 32 => a,
+                            _ => grain,
+                        };
+                        px[((y * side + x) * 4 + 3) as usize] = a;
+                    }
+                }
+            }
+            px
+        };
+        let inside = (32 * side + 32) as usize;
+        let grainy = ring(None);
+        let m = Mask::by_colour(side, side, &grainy, (32, 32), 0.5);
+        assert_eq!((m.data[inside], m.data[0]), (255, 0), "the ring holds it");
+        assert_eq!(m.data.iter().filter(|&&v| v == 255).count(), 1005, "the ring's inside");
+        // as before: every pixel added up within twice a channel's range at a half
+        assert!(grainy.chunks(4).all(|p| p.iter().map(|&v| u32::from(v)).sum::<u32>() <= 255));
+        // a slit at 100 of 255 lets it through at a half (127), not at a quarter (63)
+        let slit = ring(Some(100));
+        assert_eq!(Mask::by_colour(side, side, &slit, (32, 32), 0.5).data[0], 255, "through the slit");
+        let m = Mask::by_colour(side, side, &slit, (32, 32), 0.25);
+        assert_eq!((m.data[inside], m.data[0]), (255, 0), "held at a quarter");
+    }
+}

@@ -1,0 +1,2094 @@
+package io.github.artcraftandroid.procraft.ui
+
+import io.github.artcraftandroid.procraft.InterfaceSwitch
+import io.github.artcraftandroid.procraft.APP_LANGUAGES
+import io.github.artcraftandroid.procraft.appLanguageChoice
+import io.github.artcraftandroid.procraft.languageName
+import io.github.artcraftandroid.procraft.setAppLanguage
+import io.github.artcraftandroid.procraft.tr
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import androidx.lifecycle.viewModelScope
+import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import io.github.artcraftandroid.procraft.canvas.CustomKeyAction
+import io.github.artcraftandroid.procraft.canvas.KeyBindingConflict
+import io.github.artcraftandroid.procraft.canvas.customKeyActionLabel
+import io.github.artcraftandroid.procraft.canvas.keyBindingLabel
+import io.github.artcraftandroid.procraft.canvas.label
+import io.github.artcraftandroid.procraft.core.QuickAction
+import io.github.artcraftandroid.procraft.core.PluginControl
+import io.github.artcraftandroid.procraft.core.PluginFile
+import io.github.artcraftandroid.procraft.core.PluginInfo
+import io.github.artcraftandroid.procraft.core.PluginSlider
+import io.github.artcraftandroid.procraft.core.PluginSource
+import io.github.artcraftandroid.procraft.core.pluginSliderAlong
+import io.github.artcraftandroid.procraft.core.pluginSliderAt
+import io.github.artcraftandroid.procraft.core.pluginSliderChoice
+import io.github.artcraftandroid.procraft.core.pluginSliderChoices
+import io.github.artcraftandroid.procraft.core.pluginSliderChosen
+import io.github.artcraftandroid.procraft.core.pluginSliderShown
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+import java.io.File
+import io.github.artcraftandroid.procraft.core.PanelRow
+
+private val ActionsWidth = 390.dp
+
+/** One row of the actions panel. Rows whose features are still to come show dimmed. */
+private sealed interface ActionRow
+
+/** A button row; with a [private] label, a swipe to the left shows a second button doing it privately. */
+private class Act(
+    val label: String,
+    val value: String? = null,
+    val private: String? = null,
+    val onPrivate: (() -> Unit)? = null,
+    val opensScaling: Boolean = false,
+    val opensInterface: Boolean = false,
+    val opensProShop: Boolean = false,
+    val onClick: (() -> Unit)? = null,
+) : ActionRow
+
+/** A switch row; [fixed] is a setting shown as it is, its name not dimmed. */
+private class Toggle(val label: String, val checked: Boolean, val fixed: Boolean = false, val onChange: ((Boolean) -> Unit)? = null) : ActionRow
+
+private class Heading(val label: String) : ActionRow
+
+/** A setting with its value on the right and a slider under its name, always shown. */
+private class Slide(
+    val label: String, val value: String, val fraction: Float, val tall: Dp = 63.dp,
+    val onDone: () -> Unit = {},
+    // typing the value: its number, range and unit, when they aren't the fraction as a percent
+    val numeric: Double? = null, val numericMin: Double = 0.0, val numericMax: Double = 100.0,
+    val numericDecimals: Int = 0, val numericUnit: String = "%",
+    val onNumeric: ((Double) -> Unit)? = null,
+    val onChange: (Float) -> Unit,
+) : ActionRow
+
+/**
+ * The pages the panel shows: its tabs, or a page reached from one of them (the Plugins tab's plugin
+ * store, and a plugin's page in it, go deeper in that order).
+ */
+internal enum class ActionsPage { TABS, PRESSURE, CURSOR, PEN_BUTTONS, PLUGIN_BROWSE, PLUGIN_PAGE, LANGUAGE, SHORTCUTS }
+
+/** Where Back goes from [page]: a plugin's page to the store, the rest to the tabs (the store's to its Plugins tab). */
+internal fun backFrom(page: ActionsPage): ActionsPage = if (page == ActionsPage.PLUGIN_PAGE) ActionsPage.PLUGIN_BROWSE else ActionsPage.TABS
+
+private val CurveFill get() = if (Pc.light) Color(0xFFE7E7E9) else if (Pc.proShop) Color(0xFF192230) else Color(0xFF262626)
+
+/** Advanced cursor's section headings: bold, as large as the rows, lighter than the tabs' names. */
+private val CursorHeading get() = if (Pc.light) Pc.TabIdle else if (Pc.proShop) Color(0xFFB5C2D4) else Color(0xFFB5B5B5)
+private val CurveEdge get() = if (Pc.light) Color(0xFF999999) else if (Pc.proShop) Color(0xFF405069) else Color(0xFF666666)
+private val CurveGrid get() = if (Pc.light) Color(0xFFCACACA) else if (Pc.proShop) Color(0xFF202B3C) else Color(0xFF353535)
+private val CurveLine get() = if (Pc.light) Color.Black else Color.White
+
+/** A fraction shown as the panel's sliders show it: "None" at nothing, else a percentage. */
+private fun percent(v: Float) = if (v <= 0f) tr("None") else "%.1f%%".format(v * 100f)
+
+internal class ActionsTab(val label: String, val icon: ImageVector)
+
+/** The panel's tabs across its top, in order: Plugins last, after Help. */
+internal val ActionsTabs get() = listOf(
+    ActionsTab(tr("Add"), PcIcons.TabAdd),
+    ActionsTab(tr("Canvas"), PcIcons.TabCanvas),
+    ActionsTab(tr("Share"), PcIcons.TabShare),
+    ActionsTab(tr("Video"), PcIcons.TabVideo),
+    ActionsTab(tr("Prefs"), PcIcons.TabPrefs),
+    ActionsTab(tr("Help"), PcIcons.TabHelp),
+    ActionsTab(tr("Plugins"), PcIcons.TabPlugins),
+)
+
+/** The Plugins tab's place in the row: its list of plugins, the store reached from it. */
+internal const val PLUGINS_TAB = 6
+
+/** On a model, its own tab takes Video's place. */
+internal val ModelActionsTabs get() = ActionsTabs.mapIndexed { index, tab -> if (index == 3) ActionsTab("3D", PcIcons.Tab3D) else tab }
+
+/**
+ * The tab row: its tabs share the row evenly, the panel keeping its measured width (the six it had
+ * were 54 wide, 10 apart, from 10 in), so seven are narrower. Each tab's icon keeps its size; its
+ * name is 12 at most, and drawn smaller, just enough, to fit its tab whole in a language whose word
+ * is long: never cut or wrapped.
+ */
+internal object ActionsTabRow {
+    /** Where the row starts in the panel, and how wide it is. */
+    val Start = 10.dp
+    val Width = 374.dp
+
+    /** A tab's width, of [count] across the row. */
+    fun tab(count: Int): Dp = Width / count
+
+    /** The room a tab's name has: its tab, less [LabelInset] each side so names never touch. */
+    fun labelRoom(count: Int): Dp = tab(count) - LabelInset * 2
+    val LabelInset = 2.dp
+
+    /** The name's size: [LabelMost], or smaller in steps of a quarter, never under [LabelLeast]. */
+    val LabelMost = 12.sp
+    val LabelLeast = 5.sp
+}
+
+/** A tab's name under its icon, in [room]: as big as fits, up to [ActionsTabRow.LabelMost]. */
+@Composable
+internal fun ActionsTabLabel(
+    label: String,
+    color: Color,
+    room: Dp,
+    modifier: Modifier = Modifier,
+    onTextLayout: (androidx.compose.ui.text.TextLayoutResult) -> Unit = {},
+) {
+    BasicText(
+        label,
+        style = LocalTextStyle.current.copy(color = color, fontWeight = FontWeight.Medium),
+        modifier = modifier.widthIn(max = room),
+        maxLines = 1,
+        autoSize = TextAutoSize.StepBased(minFontSize = ActionsTabRow.LabelLeast, maxFontSize = ActionsTabRow.LabelMost, stepSize = 0.25.sp),
+        onTextLayout = onTextLayout,
+    )
+}
+
+/** The actions panel: seven tabs (adding, the canvas, sharing, video, preferences, help, plugins), of grouped rows or the plugins' list. */
+@Composable
+fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var backupOpen by remember { mutableStateOf(false) }
+    var quickOpen by remember { mutableStateOf(false) }
+    var exportingVideo by remember { mutableStateOf(false) }
+    // the plugin whose Remove was tapped on the Plugins tab, while it is asked about
+    var removingPlugin by remember { mutableStateOf<PluginInfo?>(null) }
+    fun shareVideo(seconds: Int?) {
+        exportingVideo = false
+        if (vm.timeLapseFrames() == 0) {
+            dialog = tr("Time-lapse") to tr("There is no time-lapse to export yet.")
+            return
+        }
+        // one at a time: the one under way shares when it's made
+        if (vm.timeLapseExporting) return
+        // made outside the panel, which may be closed meanwhile: the share comes all the same
+        // (cancelled or failed, there is nothing to share; a failure is told)
+        vm.viewModelScope.launch {
+            vm.exportTimeLapse(seconds)?.let { video -> offerToShare(vm, context, listOf(video), "video/mp4") }
+        }
+    }
+    var page by remember { mutableStateOf(ActionsPage.TABS) }
+    // back from the store, on the Plugins tab
+    fun backToPlugins() {
+        vm.actionsTab = PLUGINS_TAB
+        page = backFrom(ActionsPage.PLUGIN_BROWSE)
+    }
+    // a plugin file from the Plugins tab's Import
+    val pluginImporter = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let(vm::offerPlugin)
+    }
+    // the tab whose rows are shown: changing tabs, the old rows fade out, then the new ones fade in
+    var shownTab by remember { mutableStateOf(vm.actionsTab) }
+    val rowsShown = remember { androidx.compose.animation.core.Animatable(1f) }
+    LaunchedEffect(vm.actionsTab) {
+        if (shownTab == vm.actionsTab) return@LaunchedEffect
+        rowsShown.animateTo(0f, Motion.actionsTabOut())
+        shownTab = vm.actionsTab
+        rowsShown.animateTo(1f, Motion.actionsTabIn())
+    }
+    // Brush scaling's menu is open
+    var scalingMenu by remember { mutableStateOf(false) }
+    // Interface's menu (Pocket / Full) is open
+    var interfaceMenu by remember { mutableStateOf(false) }
+    // Interface style's menu (ProShop / Original) is open
+    var proShopMenu by remember { mutableStateOf(false) }
+    // a PDF waiting on its quality
+    var pdfAsking by remember { mutableStateOf<CanvasViewModel.Export?>(null) }
+    // made outside the panel, which may be closed meanwhile; cancelled or failed (that is told),
+    // nothing is shared
+    fun share(kind: CanvasViewModel.Export, pdfQuality: Int = 100) {
+        vm.viewModelScope.launch {
+            val files = vm.export(kind, pdfQuality)
+            if (files.isNotEmpty()) offerToShare(vm, context, files, kind.mime)
+        }
+    }
+    // the layered package, named with ours or the other app's extension
+    fun sharePackage(extension: String) {
+        vm.viewModelScope.launch {
+            vm.exportPackageFile(extension)?.let { offerToShare(vm, context, listOf(it), "application/octet-stream") }
+        }
+    }
+    fun share(jpeg: Boolean) {
+        vm.viewModelScope.launch {
+            vm.exportImage(jpeg)?.let { offerToShare(vm, context, listOf(it), if (jpeg) "image/jpeg" else "image/png") }
+        }
+    }
+    // a file a plugin makes of the artwork's layers of a kind it adds
+    fun share(e: io.github.artcraftandroid.procraft.core.PluginExport) {
+        vm.viewModelScope.launch {
+            vm.exportPlugin(e)?.let { offerToShare(vm, context, listOf(it), e.mime) }
+        }
+    }
+    // whether the picture being picked or taken goes on a private layer
+    var privately by remember { mutableStateOf(false) }
+    val pickPhoto = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let { vm.insertPicture(it, privately) }
+    }
+    val pickFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { vm.insertPicture(it, privately) }
+    }
+    // a custom theme file (.procraft-theme) in, and the theme in use back out as one
+    val pickTheme = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let {
+            val json = runCatching {
+                context.contentResolver.openInputStream(it)?.bufferedReader()?.use { r -> r.readText() }
+            }.getOrNull()
+            if (json == null || !vm.importCustomTheme(json)) {
+                dialog = tr("Import theme") to tr("That file is not a usable .procraft-theme theme.")
+            }
+        }
+    }
+    val saveTheme = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        uri?.let {
+            val json = vm.customThemeJson ?: io.github.artcraftandroid.procraft.ui.Pc.CustomTheme(
+                name = "ProShop C",
+                accent = io.github.artcraftandroid.procraft.ui.Pc.ProAccent,
+                accentFill = io.github.artcraftandroid.procraft.ui.Pc.ProAccentFill,
+                panel = io.github.artcraftandroid.procraft.ui.Pc.Panel,
+                card = io.github.artcraftandroid.procraft.ui.Pc.ProCard,
+                glass = io.github.artcraftandroid.procraft.ui.Pc.ProGlass,
+                edge = io.github.artcraftandroid.procraft.ui.Pc.ProEdge,
+                row = io.github.artcraftandroid.procraft.ui.Pc.Row,
+                cornerRadius = io.github.artcraftandroid.procraft.ui.Pc.PopoverCorner.value,
+            ).toJson()
+            runCatching {
+                context.contentResolver.openOutputStream(it)?.bufferedWriter()?.use { w -> w.write(json) }
+            }
+        }
+    }
+    // the camera writes its picture to a file of ours, which goes in like a photo
+    val photo = remember {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        FileProvider.getUriForFile(context, context.packageName + ".files", File(dir, "camera.jpg"))
+    }
+    val takePhoto = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.TakePicture()) { taken ->
+        if (taken) vm.insertPicture(photo, privately)
+    }
+    fun file(private: Boolean) {
+        privately = private
+        // a video's frames come in too
+        pickFile.launch(arrayOf("image/*", "video/*"))
+    }
+    fun photoFrom(private: Boolean) {
+        privately = private
+        pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
+    }
+    fun camera(private: Boolean) {
+        privately = private
+        runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") }
+    }
+    val model = vm.modelOpen
+    val tabs = if (model) ModelActionsTabs else ActionsTabs
+    val groups: List<List<ActionRow>> = if (model && shownTab <= 3) modelGroups(vm, shownTab, { k, q -> share(k, q) }, pickFile = { pickFile.launch(arrayOf("image/*")) },
+        pickPhoto = { pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+        takePhoto = { runCatching { takePhoto.launch(photo) }.onFailure { dialog = tr("Take a photo") to tr("No camera app is available.") } },
+    ) else when (shownTab) {
+        0 -> listOf(
+            // swiped to the left, the first three and Paste put what they bring on a private layer
+            listOf(
+                Act(tr("Insert a file"), private = tr("Insert a private file"), onPrivate = { file(true) }) { file(false) },
+                Act(tr("Insert a photo"), private = tr("Insert a private photo"), onPrivate = { photoFrom(true) }) { photoFrom(false) },
+                Act(tr("Take a photo"), private = tr("Take a private photo"), onPrivate = { camera(true) }) { camera(false) },
+                Act(tr("Add text")) { vm.addText() },
+            ),
+            // Paste is grey until something has been cut or copied
+            listOf(
+                Act(tr("Cut")) { vm.cutLayer() },
+                Act(tr("Copy")) { vm.copyLayer() },
+                Act(tr("Copy canvas")) { vm.copyCanvas() },
+                Act(
+                    tr("Paste"),
+                    private = tr("Paste Private"),
+                    onPrivate = if (vm.canPaste) ({ vm.paste(private = true) }) else null,
+                    onClick = if (vm.canPaste) ({ vm.paste() }) else null,
+                ),
+            ),
+        )
+        1 -> listOf(
+            listOf(Act(tr("Crop & Resize")) { vm.beginCrop() }),
+            listOf(
+                Toggle(tr("Animation Assist"), vm.animation?.pages == false) { vm.changeAnimationAssist(it) },
+                Toggle(tr("Page Assist"), vm.animation?.pages == true) { vm.changePageAssist(it) },
+                Toggle(tr("Drawing Guide"), vm.guide?.on == true) { vm.setGuideOn(it) },
+                // only with the guide on
+                Act(tr("Edit Drawing Guide"), onClick = if (vm.guide?.on == true) ({ vm.openGuideEditor() }) else null),
+            ),
+            listOf(
+                Toggle(tr("Rulers"), vm.guide?.rulers == true) { vm.setRulers(it) },
+                Toggle(tr("Lock Guides"), vm.guide?.linesLocked == true) { vm.setGuideLinesLocked(it) },
+                Toggle(tr("Snap to Guides"), vm.guide?.linesSnap != false) { vm.setGuideLinesSnap(it) },
+                Act(
+                    tr("Guide Colour"),
+                    value = when (vm.guide?.linesColor?.take(3)) {
+                        listOf(0f, 0.75f, 1f) -> tr("Cyan")
+                        listOf(1f, 0.2f, 0.6f) -> tr("Magenta")
+                        listOf(0.2f, 0.9f, 0.3f) -> tr("Green")
+                        listOf(1f, 0.55f, 0f) -> tr("Orange")
+                        else -> tr("Custom")
+                    },
+                ) {
+                    val colours = listOf(
+                        listOf(0f, 0.75f, 1f), listOf(1f, 0.2f, 0.6f), listOf(0.2f, 0.9f, 0.3f), listOf(1f, 0.55f, 0f),
+                    )
+                    val now = colours.indexOf(vm.guide?.linesColor?.take(3))
+                    val next = colours[(now + 1) % colours.size]
+                    vm.setGuideLinesColor(next[0], next[1], next[2])
+                },
+                Act(tr("Clear Guides"), onClick = if (vm.guide?.guideLines?.isNotEmpty() == true && vm.guide?.linesLocked != true) ({ vm.clearGuideLines() }) else null),
+            ),
+            listOf(Toggle(tr("Reference"), vm.referenceOn) { vm.changeReferenceOn(it) }),
+            listOf(Act(tr("Flip horizontal")) { vm.flipCanvas(horizontal = true) }, Act(tr("Flip vertical")) { vm.flipCanvas(horizontal = false) }),
+            listOf(Act(tr("Canvas information")) { vm.canvasInfoOpen = true }),
+        )
+        2 -> listOf(
+            listOfNotNull(
+                Heading(tr("Share Image")),
+                // ours first, then the same package named for the other app
+                Act(CanvasViewModel.OWN_LABEL) { sharePackage(CanvasViewModel.OWN_EXTENSION) },
+                Act(CanvasViewModel.PACKAGE_LABEL) { sharePackage(CanvasViewModel.PACKAGE_EXTENSION) },
+                Act(tr("PSD")) { share(CanvasViewModel.Export.PSD) },
+                Act(tr("PDF")) { pdfAsking = CanvasViewModel.Export.PDF },
+                Act(tr("JPEG")) { share(jpeg = true) },
+                Act(tr("PNG")) { share(jpeg = false) },
+                Act(tr("TIFF")) { share(CanvasViewModel.Export.TIFF) },
+                // a plugin's artwork, its shapes kept
+                Act(tr("SVG")) { share(CanvasViewModel.Export.SVG) }.takeIf { vm.session?.exportsSvg() == true },
+                // files plugins make of the artwork's layers of kinds they add, under their own names
+                *vm.session?.pluginExports().orEmpty().map { e -> Act(e.label) { share(e) } }.toTypedArray(),
+            ),
+            listOf(
+                Heading(tr("Share Layers")),
+                Act(tr("PDF")) { pdfAsking = CanvasViewModel.Export.LAYERS_PDF },
+                Act(tr("PNG Files")) { share(CanvasViewModel.Export.LAYER_PNGS) },
+                Act(tr("Animated GIF")) { vm.animatedExport = CanvasViewModel.Animated.GIF },
+                Act(tr("Animated PNG")) { vm.animatedExport = CanvasViewModel.Animated.PNG },
+                Act(tr("Animated MP4")) { vm.animatedExport = CanvasViewModel.Animated.MP4 },
+                Act(tr("Animated HEVC")) { vm.animatedExport = CanvasViewModel.Animated.HEVC },
+            ),
+        )
+        3 -> listOf(
+            listOf(
+                // Replay and Export wait for something recorded
+                Act(
+                    tr("Time-lapse Replay"),
+                    onClick = {
+                        // the panel fades away as the replay takes the screen
+                        vm.fadePanels()
+                        vm.timeLapseReplaying = true
+                    }.takeIf { vm.timeLapseRecorded },
+                ),
+                Toggle(tr("Time-lapse Recording"), vm.timeLapseRecording) { vm.changeTimeLapseRecording(it) },
+            ),
+            listOf(Act(tr("Export time-lapse video"), onClick = { exportingVideo = true }.takeIf { vm.timeLapseRecorded })),
+        )
+        4 -> listOfNotNull(
+            // the interface style first, where it is found at once: ProShop's new chrome,
+            // or the original bars back exactly as they were (switched at once, kept)
+            listOf(
+                Act(
+                    tr("Interface style"),
+                    value = if (vm.proShopUi) "ProShop C" else tr("Original") + " Procreate",
+                    opensProShop = true,
+                ) { proShopMenu = true },
+                Act(
+                    tr("Custom theme"),
+                    value = io.github.artcraftandroid.procraft.ui.Pc.customTheme?.name ?: tr("None"),
+                ) { pickTheme.launch(arrayOf("*/*")) },
+                Act(tr("Export theme")) { saveTheme.launch("proshop-c.procraft-theme") },
+                Act(tr("Remove custom theme"), onClick = { vm.clearCustomTheme() }.takeIf { vm.customThemeJson != null }),
+                Act(
+                    io.github.artcraftandroid.procraft.cloud.qtr("Local backup", "本地備份", "本地备份"),
+                ) { backupOpen = true },
+                Act(io.github.artcraftandroid.procraft.cloud.qtr("Quick actions", "快捷操作", "快捷操作")) { quickOpen = true },
+            ),
+            // the app's own language, first and in both tongues, for systems with no
+            // per-app language setting to reach it by
+            listOf(
+                Act(
+                    if (tr("Language") == "Language") "Language" else tr("Language") + " / Language",
+                    value = appLanguageChoice(context)?.let { languageName(it) } ?: tr("System default"),
+                ) { page = ActionsPage.LANGUAGE },
+                Act(tr("Keyboard shortcuts"), value = tr("Customize")) { page = ActionsPage.SHORTCUTS },
+            ),
+            listOf(
+                Toggle(tr("Light interface"), vm.lightInterface) { vm.changeLightInterface(it) },
+                Toggle(tr("Frosted Glass"), vm.frostOn) { vm.changeFrost(on = it) },
+                Slide(
+                    tr("Glass Blur"), "%.0f%%".format(vm.frostStrength * 100f), vm.frostStrength / 2f,
+                    onChange = { vm.changeFrost(strength = it * 2f) },
+                ),
+                Toggle(tr("Right-hand interface"), vm.rightHanded) { vm.changeRightHanded(it) },
+                Act(tr("Brush scaling"), value = if (vm.brushOnScreen) tr("Screen") else tr("Canvas"), opensScaling = true) {
+                    scalingMenu = true
+                },
+                Toggle(tr("Project canvas"), vm.projectCanvas) { vm.changeProjectCanvas(it) },
+                Toggle(tr("Brush cursor"), vm.brushCursorOn) { vm.changeBrushCursor(it) },
+                Act(tr("Advanced cursor settings")) { page = ActionsPage.CURSOR },
+            ),
+            listOf(
+                Act(tr("Pen buttons")) { page = ActionsPage.PEN_BUTTONS },
+                Act(tr("Pressure and Smoothing")) { page = ActionsPage.PRESSURE },
+                Act(tr("Gesture controls")) { vm.gestureControlsOpen = true },
+            ),
+            listOf(
+                Slide(
+                    tr("Rapid undo delay"),
+                    "%.2fs".format(vm.rapidUndoDelay),
+                    (vm.rapidUndoDelay - CanvasViewModel.RAPID_UNDO_MIN_S) / (CanvasViewModel.RAPID_UNDO_MAX_S - CanvasViewModel.RAPID_UNDO_MIN_S),
+                    numeric = vm.rapidUndoDelay.toDouble(),
+                    numericMin = CanvasViewModel.RAPID_UNDO_MIN_S.toDouble(),
+                    numericMax = CanvasViewModel.RAPID_UNDO_MAX_S.toDouble(),
+                    numericDecimals = 2, numericUnit = "s",
+                    onNumeric = { vm.changeRapidUndoDelay(it.toFloat()) },
+                ) { vm.changeRapidUndoDelay(CanvasViewModel.RAPID_UNDO_MIN_S + it * (CanvasViewModel.RAPID_UNDO_MAX_S - CanvasViewModel.RAPID_UNDO_MIN_S)) },
+                Slide(tr("Selection mask visibility"), "%.1f%%".format(vm.selectionVisibility * 100f), vm.selectionVisibility, onChange = vm::changeSelectionVisibility),
+            ),
+            listOf(Toggle(tr("Size & Opacity sidebar"), vm.showSideBar) { vm.showSideBar = it }),
+            // an app carrying the phone interface too: the switch to it, the artwork open taken along
+            vm.switchToPhone?.let { listOf(Act(tr("Interface"), value = InterfaceSwitch.CHOICES[InterfaceSwitch.FULL_ROW], opensInterface = true) { interfaceMenu = true }) },
+        )
+        // the plugins' list, not rows
+        PLUGINS_TAB -> emptyList()
+        else -> listOf(
+            listOf(
+                Act(tr("About ProShop C")) { dialog = tr("ProShop C") to (tr("Version {0}", versionName(context)) + "\n\n" + tr("ProShop C (the C stands for Craft) is a modified version based on the official ProCraft 0.0.9-beta release. It is not an official ProCraft release.\n\nOriginal project: ProCraft by Mewtewpew, https://github.com/bearcraft-studios/procraft\nLicence: MIT OR Apache-2.0 (at your option).\n\nApp icon: a brush stroke curved into a C, made for this modified version.\n\nPhotoshop-style features were added to this modified version by reference to PhotoCraft (https://github.com/storytold/photocraft), a separate project by a different developer.\n\nChanges in this modified version: Traditional and Simplified Chinese localisation; a ProShop C interface style (with the original interface kept); a new app icon; and added features, including Photoshop-style layer effects, smart and vector layers, a pen tool, content-aware fill, a filter gallery, guides and keyboard shortcuts.\n\nThis modified version was made with AI assistance.\n\nThe full MIT and Apache-2.0 licence texts are under Licences.")) },
+                Act(tr("Licences")) { dialog = tr("Licences") to licences(context) },
+            ),
+            listOf(
+                Act(tr("Keyboard shortcuts")) {
+                    // the system's list of them, which the app fills in (MainActivity)
+                    var c = context
+                    while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
+                    (c as? android.app.Activity)?.requestShowKeyboardShortcuts()
+                },
+                Act(tr("Advanced settings")) {
+                    // the app's own settings page, apart from the canvas
+                    runCatching { context.startActivity(Intent(context, io.github.artcraftandroid.procraft.SettingsActivity::class.java)) }
+                },
+                Act(tr("Share log")) {
+                    // made outside the panel, which may be closed meanwhile
+                    shareLog(context, vm.viewModelScope) { dialog = tr("Share log") to LOG_NOT_READY }
+                },
+            ),
+            // local backup, as the localised build's panel has it
+            listOf(
+                Act(io.github.artcraftandroid.procraft.cloud.qtr("Backup", "備份", "备份")) { backupOpen = true },
+                Act(io.github.artcraftandroid.procraft.cloud.qtr("Quick actions", "快捷操作", "快捷操作")) { quickOpen = true },
+            ),
+        )
+    }
+    Popover(ActionsWidth, arrowX, modifier) {
+        androidx.compose.animation.AnimatedContent(
+            page,
+            // (the pages go deeper in their order: the tabs, Browse, a plugin's page)
+            transitionSpec = { Motion.panelPage(forward = targetState.ordinal > initialState.ordinal) },
+            label = "page",
+        ) { shown ->
+            Column {
+                if (shown == ActionsPage.PRESSURE) {
+                    PressurePage(vm) { page = ActionsPage.TABS }
+                    return@Column
+                }
+                if (shown == ActionsPage.CURSOR) {
+                    CursorPage(vm) { page = ActionsPage.TABS }
+                    return@Column
+                }
+                if (shown == ActionsPage.PLUGIN_BROWSE) {
+                    PluginBrowsePage(vm.pluginBrowse, onBack = ::backToPlugins) { id ->
+                        vm.pluginBrowse.openPage(id)
+                        page = ActionsPage.PLUGIN_PAGE
+                    }
+                    return@Column
+                }
+                if (shown == ActionsPage.PLUGIN_PAGE) {
+                    PluginStorePage(
+                        vm.pluginBrowse,
+                        onBack = {
+                            vm.pluginBrowse.closePage()
+                            page = backFrom(ActionsPage.PLUGIN_PAGE)
+                        },
+                        onTurn = { id, on -> vm.pluginList.firstOrNull { it.id == id }?.let { vm.setPluginOn(it, on) } },
+                        onRemove = { id -> vm.pluginList.firstOrNull { it.id == id }?.let { removingPlugin = it } },
+                    )
+                    return@Column
+                }
+                if (shown == ActionsPage.PEN_BUTTONS) {
+                    PenButtonsPage(vm) { page = ActionsPage.TABS }
+                    return@Column
+                }
+                if (shown == ActionsPage.LANGUAGE) {
+                    LanguagePage { page = ActionsPage.TABS }
+                    return@Column
+                }
+                if (shown == ActionsPage.SHORTCUTS) {
+                    ShortcutsPage(vm) { page = ActionsPage.TABS }
+                    return@Column
+                }
+                // the title where it stood alone; on the Plugins tab, Import at its right
+                Row(Modifier.fillMaxWidth().padding(top = 22.dp).height(34.dp)) {
+                    Text(
+                        tr("Actions"),
+                        color = Pc.PanelTitle,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(start = 24.dp).weight(1f),
+                    )
+                    // on the Plugins tab, a plugin file brought in
+                    if (shownTab == PLUGINS_TAB) {
+                        Box(
+                            Modifier.height(34.dp).graphicsLayer { alpha = rowsShown.value }.clickable { pluginImporter.launch(arrayOf("*/*")) }.padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(tr("Import"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+                        }
+                    }
+                }
+                Row(Modifier.padding(start = ActionsTabRow.Start).width(ActionsTabRow.Width).height(60.dp)) {
+                    val room = ActionsTabRow.labelRoom(tabs.size)
+                    tabs.forEachIndexed { i, tab ->
+                        // a tab lights up as soon as it is touched; the old one goes out when it is let go
+                        val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                        val held = heldOf(touch)
+                        val lit = i == vm.actionsTab || held
+                        Box(Modifier.weight(1f).fillMaxHeight().clickable(touch, indication = null) { vm.actionsTab = i }) {
+                            Icon(
+                                tab.icon,
+                                contentDescription = null,
+                                tint = if (lit) Pc.Accent else Pc.TabIdle,
+                                // a 50 frame centred 24 down
+                                modifier = Modifier.align(Alignment.TopCenter).offset(y = (-1).dp).requiredSize(50.dp),
+                            )
+                            ActionsTabLabel(tab.label, if (lit) Pc.Text else Pc.TabIdle, room, Modifier.align(Alignment.TopCenter).padding(top = 41.dp))
+                        }
+                    }
+                }
+                // the Plugins tab: its list in place of rows
+                if (shownTab == PLUGINS_TAB) {
+                    PluginList(vm, Modifier.graphicsLayer { alpha = rowsShown.value }, onRemove = { removingPlugin = it }) { page = ActionsPage.PLUGIN_BROWSE }
+                    return@Column
+                }
+                Column(
+                    Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
+                        .graphicsLayer { alpha = rowsShown.value },
+                ) {
+                    groups.forEachIndexed { g, all ->
+                        if (g > 0) Spacer(Modifier.height(20.dp))
+                        // a group led by a heading shows it above the group, not as a row of it
+                        val heading = all.firstOrNull() as? Heading
+                        if (heading != null) {
+                            Box(Modifier.fillMaxWidth().height(45.dp)) {
+                                Text(heading.label, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 13.dp, top = 7.dp))
+                            }
+                        }
+                        val rows = if (heading != null) all.drop(1) else all
+                        Box {
+                            Group(rows)
+                            // beside Brush scaling, the third row
+                            if (rows.any { it is Act && it.opensScaling }) MenuPresence(scalingMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                                ChoiceMenu(
+                                    look,
+                                    listOf(tr("Relative to canvas"), tr("Relative to screen")), if (vm.brushOnScreen) 1 else 0, offsetY = 82.dp,
+                                    onPick = {
+                                        vm.changeBrushScaling(it == 1)
+                                        scalingMenu = false
+                                    },
+                                    onDismiss = { scalingMenu = false },
+                                )
+                            }
+                            // Interface style's menu at its row, the first of its group
+                            if (rows.any { it is Act && it.opensProShop }) MenuPresence(proShopMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                                ChoiceMenu(
+                                    look,
+                                    listOf("ProShop C", tr("Original") + " Procreate"), if (vm.proShopUi) 0 else 1, offsetY = (-8).dp,
+                                    onPick = {
+                                        proShopMenu = false
+                                        vm.changeProShopUi(it == 0)
+                                    },
+                                    onDismiss = { proShopMenu = false },
+                                )
+                            }
+                            // Interface's menu at its row, the first of its group
+                            if (rows.any { it is Act && it.opensInterface }) MenuPresence(interfaceMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                                ChoiceMenu(
+                                    look,
+                                    InterfaceSwitch.CHOICES, InterfaceSwitch.FULL_ROW, offsetY = (-8).dp,
+                                    onPick = {
+                                        interfaceMenu = false
+                                        val to = vm.switchToPhone
+                                        if (to != null && InterfaceSwitch.switchPicked(it)) vm.leaveForSwitch(to)
+                                    },
+                                    onDismiss = { interfaceMenu = false },
+                                )
+                            }
+                        }
+                    }
+                    // what plugins put in the Canvas tab
+                    if (shownTab == 1 && !model) PluginCanvasRows(vm)
+                }
+            }
+        }
+    }
+    // the time-lapse in full or cut to 30 seconds (a tap outside: neither)
+    Alert(
+        if (exportingVideo) Unit else null,
+        title = { tr("Video length") },
+        message = { "" },
+        action = tr("30 Seconds"),
+        onCancel = { exportingVideo = false },
+        onAction = { shareVideo(30) },
+        icon = PcIcons.Clock,
+        destructive = false,
+        cancel = tr("Full length"),
+        first = { shareVideo(null) },
+    )
+    // recording turned off with something recorded: deleted, or kept (a tap beside it keeps it)
+    Alert(
+        if (vm.purgeAsking) Unit else null,
+        title = { tr("Purge Video?") },
+        message = { tr("The video recorded so far will be deleted.\nIt can't be brought back.") },
+        action = tr("Purge"),
+        onCancel = { vm.answerPurge(false) },
+        onAction = { vm.answerPurge(true) },
+        icon = PcIcons.AlertQuestion,
+        cancel = tr("Don't Purge"),
+    )
+    // Install from URL, asked from Browse: a repository or a plugin file's address
+    Alert(
+        if (vm.pluginBrowse.askingUrl) Unit else null,
+        title = { tr("Install from URL") },
+        message = { tr("A GitHub repository (owner/name or its address), or the https address of a plugin file.") },
+        action = tr("Install"),
+        onCancel = vm.pluginBrowse::cancelUrl,
+        onAction = { vm.pluginBrowse.installUrl() },
+        destructive = false,
+        field = vm.pluginBrowse.urlText,
+        onField = { vm.pluginBrowse.urlText = it },
+    )
+    // asked from the Plugins tab, over the whole screen as the panel's other alerts are (one placed
+    // in the page's scrolled cards was centred on its card, partly off the screen: on some devices
+    // it never showed, and the next tap cancelled it unseen)
+    RestrictedOffAlert(vm)
+    Alert(
+        removingPlugin,
+        title = { tr("Remove this plugin?") },
+        message = { tr("“{0}” goes, and its settings with it.", it.name) },
+        action = tr("Remove"),
+        icon = PcIcons.Trash,
+        onCancel = { removingPlugin = null },
+        onAction = {
+            removingPlugin = null
+            vm.removePlugin(it)
+        },
+    )
+    PdfQualityAlert(pdfAsking != null, onCancel = { pdfAsking = null }) { quality ->
+        pdfAsking?.let { share(it, quality.jpeg) }
+        pdfAsking = null
+    }
+    if (quickOpen) {
+        QuickActionsDialog(vm = vm, onDismiss = { quickOpen = false })
+    }
+    if (backupOpen) {
+        LocalBackupDialog(
+            artworksDir = java.io.File(context.filesDir, "artworks"),
+            onRestored = { vm.refreshGallery() },
+            onDismiss = { backupOpen = false },
+        )
+    }
+    dialog?.let { (title, text) ->
+        AlertDialog(
+        containerColor = if (Pc.proShop && !Pc.light) Color(0xFF141C28) else androidx.compose.material3.MaterialTheme.colorScheme.surface,
+            onDismissRequest = { dialog = null },
+            title = { Text(title) },
+            text = { Text(text, modifier = Modifier.heightIn(max = 420.dp).kineticVerticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { dialog = null }) { Text(tr("Done")) } },
+        )
+    }
+    // a binding that runs into keys already taken, asked about over the panel
+    Alert(
+        vm.pendingKeyBinding,
+        title = { tr("Shortcut already in use") },
+        message = { keyBindingConflictMessage(vm, it) },
+        action = tr("Override"),
+        onCancel = vm::cancelPendingKeyBinding,
+        onAction = { vm.confirmPendingKeyBinding() },
+        destructive = false,
+    )
+}
+
+/** What a binding Prefs asks about runs into, a line each, and what overriding does. */
+private fun keyBindingConflictMessage(vm: CanvasViewModel, pending: CanvasViewModel.PendingKeyBinding): String {
+    val keys = keyBindingLabel(pending.binding)
+    return pending.conflicts.joinToString("\n") { conflict ->
+        when (conflict) {
+            is KeyBindingConflict.Exact -> tr(
+                "{0} is already used for {1}. Overriding leaves {1} with no key.",
+                keys, customKeyActionLabel(conflict.other),
+            )
+            is KeyBindingConflict.Overlap -> tr(
+                "{0} can match {1} ({2}) too. The binding asking for more modifiers wins that press.",
+                keys, customKeyActionLabel(conflict.other), keyBindingLabel(vm.keyBindings[conflict.other]),
+            )
+            is KeyBindingConflict.Together -> tr(
+                "{0} overlaps {1} ({2}): both trigger together.",
+                keys, customKeyActionLabel(conflict.other), keyBindingLabel(vm.keyBindings[conflict.other]),
+            )
+            is KeyBindingConflict.Listed -> tr(
+                "{0} is already used for {1}. Overriding means it no longer does that on the canvas.",
+                keys, tr(conflict.does),
+            )
+        }
+    }
+}
+
+/**
+ * The first four tabs' rows on a model: adding without text, the canvas's reference and
+ * information, sharing the model, pictures of it and its textures, and the 3D tab (the 2D
+ * texture, painting through, lighting, AR). Prefs and Help are as on a canvas.
+ */
+private fun modelGroups(
+    vm: CanvasViewModel,
+    tab: Int,
+    share: (CanvasViewModel.Export, Int) -> Unit,
+    pickFile: () -> Unit,
+    pickPhoto: () -> Unit,
+    takePhoto: () -> Unit,
+): List<List<ActionRow>> = when (tab) {
+    0 -> listOf(
+        listOf(Act(tr("Insert a file")) { pickFile() }, Act(tr("Insert a photo")) { pickPhoto() }, Act(tr("Take a photo")) { takePhoto() }),
+        listOf(Act(tr("Cut")) { vm.cutLayer() }, Act(tr("Copy")) { vm.copyLayer() }, Act(tr("Copy canvas")) { vm.copyCanvas() }, Act(tr("Paste"), onClick = if (vm.canPaste) ({ vm.paste() }) else null)),
+    )
+    1 -> listOf(
+        listOf(Toggle(tr("Reference"), vm.referenceOn) { vm.changeReferenceOn(it) }),
+        listOf(Act(tr("Canvas information")) { vm.canvasInfoOpen = true }),
+    )
+    2 -> listOf(
+        listOf(
+            Heading(tr("Share Model")),
+            // ours comes back whole in another copy of the app; the other package holds no model yet
+            Act(CanvasViewModel.OWN_LABEL) { share(CanvasViewModel.Export.MODEL_ARTWORK, 100) },
+            Act(CanvasViewModel.PACKAGE_LABEL),
+            Act(tr("USDZ")) { share(CanvasViewModel.Export.MODEL_USDZ, 100) },
+            Act(tr("OBJ")) { share(CanvasViewModel.Export.MODEL_OBJ, 100) },
+        ),
+        listOf(
+            Heading(tr("Share Image")),
+            Act(tr("JPEG")) { share(CanvasViewModel.Export.MODEL_JPEG, 100) },
+            Act(tr("PNG")) { share(CanvasViewModel.Export.MODEL_RENDER, 100) },
+            Act(tr("TIFF")) { share(CanvasViewModel.Export.MODEL_TIFF, 100) },
+            Act(tr("Animated GIF")) { vm.modelAnimatedExport = CanvasViewModel.Animated.GIF },
+            Act(tr("Animated PNG")) { vm.modelAnimatedExport = CanvasViewModel.Animated.PNG },
+            Act(tr("Animated MP4")) { vm.modelAnimatedExport = CanvasViewModel.Animated.MP4 },
+            Act(tr("Animated HEVC")) { vm.modelAnimatedExport = CanvasViewModel.Animated.HEVC },
+        ),
+        listOf(Heading(tr("Share Textures")), Act(tr("PNG")) { share(CanvasViewModel.Export.MODEL_TEXTURES, 100) }),
+    )
+    3 -> {
+        // showing the 2D texture, the rest is for the model
+        val shown = !vm.modelFlat
+        listOf(
+            listOf(
+                Toggle(tr("Show 2D texture"), vm.modelFlat) { vm.changeModelFlat(it) },
+                Toggle(tr("Paint through mesh"), vm.paintThrough, onChange = if (shown) ({ vm.changePaintThrough(it) }) else null),
+                Act(tr("Edit lighting & environment"), onClick = if (shown) ({ vm.openLightingStudio() }) else null),
+            ),
+            // no AR on Android yet
+            listOf(Act(tr("View in AR"))),
+        )
+    }
+    else -> emptyList()
+}
+
+/**
+ * A small menu over a row's right end: its choices, each with a round mark, the chosen one ticked;
+ * 254 wide, its top 7 above the row.
+ */
+@Composable
+private fun ChoiceMenu(look: Modifier, choices: List<String>, chosen: Int, offsetY: Dp, onPick: (Int) -> Unit, onDismiss: () -> Unit) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    PcPopup(
+        textScale = MATCHED_POPUP_TEXT,
+        alignment = Alignment.TopEnd,
+        // its left edge 54 in from the row's right end
+        offset = with(density) { androidx.compose.ui.unit.IntOffset(200.dp.roundToPx(), offsetY.roundToPx()) },
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+    ) {
+        val shape = RoundedCornerShape(26.dp)
+        Column(look.width(254.dp).clip(shape).background(Pc.MenuFill).border(1.dp, ChoiceMenuRim, shape).padding(vertical = 8.dp)) {
+            choices.forEachIndexed { i, label ->
+                Row(
+                    Modifier.fillMaxWidth().height(40.dp).clickable { onPick(i) }.padding(start = 20.dp, end = 19.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(label, color = Pc.Text, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                    Radio(i == chosen)
+                }
+            }
+        }
+    }
+}
+
+/** The choice menu's light rim. */
+private val ChoiceMenuRim = Color(0x33FFFFFF)
+
+/**
+ * Advanced cursor settings, a page of the panel: when the brush cursor shows, and how it is drawn.
+ */
+@Composable
+private fun CursorPage(vm: CanvasViewModel, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+        }
+        Text(tr("Advanced cursor"), color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+    // scrolling, as the other pages do, where the panel is shorter than the page (a phone on its side)
+    Column(Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+        Text(tr("Brush cursor visibility"), color = CursorHeading, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 6.dp, bottom = 8.dp))
+        ChoiceGroup(listOf(tr("Show while hovering"), tr("Show while painting"), tr("Show both")), vm.cursorShows.ordinal) {
+            vm.changeCursorShows(CanvasViewModel.CursorShows.entries[it])
+        }
+        Text(tr("Brush outline style"), color = CursorHeading, fontSize = 17.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp, top = 28.dp, bottom = 8.dp))
+        ChoiceGroup(listOf(tr("High contrast"), tr("Active color"), tr("Per brush")), vm.cursorStyle.ordinal) {
+            vm.changeCursorStyle(CanvasViewModel.CursorStyle.entries[it])
+        }
+    }
+}
+
+/** What a pen button set to [a] says it does: its QuickMenu action, or (null) what Gesture controls say. */
+private fun penButtonLabel(a: QuickAction?): String = a?.label ?: tr("Gesture controls")
+
+/**
+ * Pen buttons, a page of the panel: what the pen's first and second side buttons do, a QuickMenu
+ * action each (Undo, Redo, ...) or, as they start, what Gesture controls say. A row tapped lists
+ * the choices, the one set blue; a choice tapped sets it and comes back.
+ */
+@Composable
+private fun PenButtonsPage(vm: CanvasViewModel, onBack: () -> Unit) {
+    // the button whose choices are listed (true: the second), or none
+    var picking by remember { mutableStateOf<Boolean?>(null) }
+    val second = picking
+    BackHandler { if (second != null) picking = null else onBack() }
+    val title = when (second) {
+        null -> tr("Pen buttons")
+        false -> tr("Pen button")
+        true -> tr("Pen second button")
+    }
+    Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp, 34.dp).clickable { if (second != null) picking = null else onBack() }, contentAlignment = Alignment.Center) {
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+        }
+        Text(title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+    // the plugins' actions a button can run, of those on: after the app's own, by their labels
+    val pluginActions = remember(vm.pluginList) { vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.PEN) }
+    val pluginSet = { i: Int -> vm.penButtonPlugins.getOrNull(i)?.let { key -> pluginActions.firstOrNull { it.key == key } } }
+    val label = { i: Int -> pluginSet(i)?.label ?: penButtonLabel(vm.penButtonActions.getOrNull(i)) }
+    if (second == null) {
+        Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+            Group(
+                listOf(
+                    Act(tr("Pen button"), value = label(0)) { picking = false },
+                    Act(tr("Pen second button"), value = label(1)) { picking = true },
+                ),
+            )
+        }
+        return
+    }
+    val choices = remember { io.github.artcraftandroid.procraft.core.penButtonChoices() }
+    val at = if (second) 1 else 0
+    val set = vm.penButtonActions.getOrNull(at)
+    val chosen = pluginSet(at)?.let { choices.size + pluginActions.indexOf(it) } ?: choices.indexOf(set).coerceAtLeast(0)
+    Column(Modifier.heightIn(max = 520.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+        ChoiceGroup(choices.map(::penButtonLabel) + pluginActions.map { it.label }, chosen) {
+            val plugin = pluginActions.getOrNull(it - choices.size)
+            if (plugin != null) vm.setPenButtonPlugin(second, plugin.key) else vm.setPenButtonAction(second, choices.getOrNull(it))
+            picking = null
+        }
+    }
+}
+
+/**
+ * The Plugins tab's list: a card each, drawn from what the list says of them, in the order they were
+ * put in. A card held by its name lifts and follows the finger or pen, faint where it was; let go
+ * over another card, it takes that one's place. Remove asks first.
+ */
+@Composable
+private fun PluginList(vm: CanvasViewModel, modifier: Modifier, onRemove: (PluginInfo) -> Unit, onBrowse: () -> Unit) {
+    androidx.compose.runtime.LaunchedEffect(Unit) { vm.readPlugins() }
+    val shown = vm.pluginList
+    // a card held and dragged: whose, where the finger is and where on the card it took hold
+    var dragged by remember { mutableStateOf<String?>(null) }
+    var dragAt by remember { mutableStateOf(Offset.Zero) }
+    var grab by remember { mutableStateOf(Offset.Zero) }
+    // where the cards are (window pixels), for a dragged one to land, and how tall their heads are
+    val cardBounds = remember { androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.ui.geometry.Rect>() }
+    val headHeights = remember { androidx.compose.runtime.mutableStateMapOf<String, Int>() }
+    var listBounds by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+    // let go over another card: to its place
+    fun drop() {
+        val id = dragged ?: return
+        dragged = null
+        val to = shown.indexOfFirst { cardBounds[it.id]?.contains(dragAt) == true }
+        if (to >= 0 && shown.getOrNull(to)?.id != id) vm.movePlugin(id, to)
+    }
+    // (for a hold that began before the list last changed)
+    val dropNow by rememberUpdatedState(::drop)
+    Box(modifier.onGloballyPositioned { listBounds = it.boundsInWindow() }) {
+        Column(
+            Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 13.dp),
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp),
+        ) {
+            // a card, wherever it is: core plugins (those the app comes with) first, then the community's
+            val cardFor: @Composable (PluginInfo) -> Unit = { plugin -> androidx.compose.runtime.key(plugin.id) {
+                val id = plugin.id
+                // gone from the list, it is nowhere: where it last was may be under another card
+                androidx.compose.runtime.DisposableEffect(id) {
+                    onDispose {
+                        cardBounds.remove(id)
+                        headHeights.remove(id)
+                    }
+                }
+                PluginCard(
+                    plugin,
+                    vm,
+                    Modifier.onGloballyPositioned { cardBounds[id] = it.boundsInWindow() }.alpha(if (dragged == id) 0.3f else 1f),
+                    head = Modifier.onSizeChanged { headHeights[id] = it.height }.pointerInput(id) {
+                        // held still, the card lifts; the rest of the press is its drag's, taken before
+                        // the list under it sees it (moved first, the list scrolls instead)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val long = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                            grab = long.position
+                            dragAt = (cardBounds[id]?.topLeft ?: Offset.Zero) + long.position
+                            dragged = id
+                            try {
+                                while (true) {
+                                    val change = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial).changes.firstOrNull { it.id == long.id }
+                                    if (change == null || change.isConsumed) {
+                                        dragged = null
+                                        break
+                                    }
+                                    val by = change.positionChangeIgnoreConsumed()
+                                    change.consume()
+                                    if (!change.pressed) {
+                                        dropNow()
+                                        break
+                                    }
+                                    dragAt += by
+                                }
+                            } catch (gone: kotlinx.coroutines.CancellationException) {
+                                dragged = null
+                                throw gone
+                            }
+                        }
+                    },
+                    onRemove = { onRemove(plugin) },
+                )
+            } }
+            val core = shown.filter { it.core }
+            val community = shown.filter { !it.core }
+            val removed = vm.removedCore
+            if (core.isNotEmpty() || removed.isNotEmpty()) {
+                PluginsSection(tr("Core plugins"))
+                core.forEach { cardFor(it) }
+                RemovedCoreCard(removed, vm::restoreCore)
+            }
+            PluginsSection(tr("Community plugins"))
+            RestrictedModeCard(vm)
+            // the plugin store: its list, each plugin's page, Install from URL, and updates
+            BrowsePluginsRow(vm.pluginBrowse, onBrowse)
+            if (community.isEmpty()) Text(tr("No community plugins yet. Browse the plugin store, or import a .craft-plugin file."), color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(16.dp))
+            community.forEach { cardFor(it) }
+        }
+        // the dragged card follows the finger: its name and what it does
+        dragged?.let { id ->
+            val plugin = shown.firstOrNull { it.id == id } ?: return@let
+            val width = cardBounds[id]?.width ?: 0f
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val at = dragAt - grab - listBounds.topLeft
+            Box(
+                Modifier.offset { androidx.compose.ui.unit.IntOffset(at.x.roundToInt(), at.y.roundToInt()) }
+                    .size(with(density) { width.toDp() }, with(density) { (headHeights[id] ?: 0).toDp() })
+                    .clip(RoundedCornerShape(22.dp)).background(Pc.RowSelected.copy(alpha = 0.9f)),
+            ) {
+                PluginHead(plugin, lifted = true)
+            }
+        }
+    }
+}
+
+/** Restricted mode in the Plugins tab's Community section: while it's on, plugins from outside the app don't run. Turning it off asks first. */
+@Composable
+private fun RestrictedModeCard(vm: CanvasViewModel) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        Row(
+            Modifier.fillMaxWidth().clickable { vm.changePluginsRestricted(!vm.pluginsRestricted) }.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(tr("Restricted mode"), color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            Switch(vm.pluginsRestricted, true)
+        }
+        Text(
+            if (vm.pluginsRestricted) tr("Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else.") else tr("Plugins from anywhere else can run. They can do anything ProCraft can do."),
+            color = Pc.ActionsRow,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        )
+    }
+}
+
+/** Restricted mode being turned off ([CanvasViewModel.askingRestrictedOff]): what plugins from outside may do, asked first. */
+@Composable
+private fun RestrictedOffAlert(vm: CanvasViewModel) {
+    Alert(
+        if (vm.askingRestrictedOff) Unit else null,
+        title = { tr("Turn off Restricted mode?") },
+        message = { vm.plugins.fullAccessWarning() },
+        action = tr("Turn Off"),
+        onCancel = vm::cancelRestrictedOff,
+        onAction = { vm.changePluginsRestricted(false, sure = true) },
+    )
+}
+
+/** A plugin card's head: its name, what it does and what is the matter with it; all in white while it is [lifted] and dragged. */
+@Composable
+private fun PluginHead(plugin: PluginInfo, modifier: Modifier = Modifier, lifted: Boolean = false, reach: String? = null) {
+    Column(modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(plugin.name, color = if (lifted) Color.White else Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+        Text(plugin.description, color = if (lifted) Color.White else Pc.ActionsRow, fontSize = 14.sp, modifier = Modifier.padding(top = 6.dp))
+        reach?.let { Text(it, color = if (lifted) Color.White else Pc.ActionsRow, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp)) }
+        plugin.problem?.let { Text(it, color = if (lifted) Color.White else Pc.SlideValue, fontSize = 14.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(top = 4.dp)) }
+    }
+}
+
+/**
+ * A plugin: its head ([head] where it is held to drag it), its controls whatever they are, what it
+ * does when tapped, and the rows that turn it on or off and remove it ([onRemove], which asks).
+ */
+@Composable
+private fun PluginCard(plugin: PluginInfo, vm: CanvasViewModel, modifier: Modifier, head: Modifier, onRemove: () -> Unit) {
+    Column(modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        PluginHead(plugin, modifier = head, reach = vm.pluginReachWords(plugin))
+        if (plugin.on && plugin.problem == null && plugin.features.isNotEmpty()) {
+            // its own, under none of its features (a folder of the whole plugin's)
+            for (control in plugin.top) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginControlRow(control, vm)
+            }
+            // made of features: each a heading with its switch, what comes under it while it is on
+            for (feature in plugin.features) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginFeatureHead(feature, vm)
+                if (!feature.control.on) continue
+                for (control in feature.controls) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    PluginControlRow(control, vm)
+                }
+                for (action in feature.actions) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    PluginActionRow(action.label) { vm.runPluginAction(action.key) }
+                }
+            }
+        } else if (plugin.on && plugin.problem == null) {
+            for (control in plugin.controls) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginControlRow(control, vm)
+            }
+            for (action in plugin.actions) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                PluginActionRow(action.label) { vm.runPluginAction(action.key) }
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+        ActionRowView(Act(if (plugin.on) tr("Turn off") else tr("Turn on")) { vm.setPluginOn(plugin, !plugin.on) })
+        if (plugin.source == PluginSource.FILE) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            ActionRowView(Act(tr("Remove"), onClick = onRemove))
+        }
+    }
+}
+
+/** One of a plugin's features as its card shows it: its name and words, and the switch that turns it on. */
+@Composable
+private fun PluginFeatureHead(feature: io.github.artcraftandroid.procraft.core.PluginFeature, vm: CanvasViewModel) {
+    val switch = feature.control
+    Row(
+        Modifier.fillMaxWidth().clickable { vm.setPluginSwitch(switch.key, !switch.on) }.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(switch.label, color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            if (feature.description.isNotEmpty()) Text(feature.description, color = Pc.ActionsRow, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
+        }
+        Switch(switch.on, true)
+    }
+}
+
+/** A plugin's control as its card shows it, whatever it is: a switch, a slider, a setting named at every step, a file. */
+@Composable
+private fun PluginControlRow(control: PluginControl, vm: CanvasViewModel) {
+    when (control) {
+        is PluginControl.Switch -> ActionRowView(Toggle(control.control.label, control.control.on) { vm.setPluginSwitch(control.control.key, it) })
+        is PluginControl.Slider -> {
+            val choices = pluginSliderChoices(control.control)
+            if (choices.isEmpty()) PluginSliderRow(control.control, vm::setPluginSlider)
+            else PluginChoiceRow(control.control, choices, vm::setPluginSlider)
+        }
+        is PluginControl.File -> PluginFileRow(control.control, vm)
+        is PluginControl.Texture -> PluginTextureRow(control.control, vm)
+        is PluginControl.Folder -> PluginFolderRow(control.control, vm)
+    }
+}
+
+/**
+ * The controls and actions the plugins that are on put in the Canvas tab, after its own rows: a
+ * group of their own, each row as on its plugin's card.
+ */
+@Composable
+private fun PluginCanvasRows(vm: CanvasViewModel) {
+    val list = vm.pluginList
+    val controls = remember(list) { vm.plugins.controlsIn(io.github.artcraftandroid.procraft.core.PluginPlace.CANVAS) }
+    val actions = remember(list) { vm.plugins.actionsIn(io.github.artcraftandroid.procraft.core.PluginPlace.CANVAS) }
+    // Edit Layout, while a plugin lets the bars move
+    val edits = vm.layoutLook.edit
+    if (controls.isEmpty() && actions.isEmpty() && !edits) return
+    Spacer(Modifier.height(20.dp))
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        controls.forEachIndexed { i, control ->
+            if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            PluginControlRow(control, vm)
+        }
+        actions.forEachIndexed { i, action ->
+            if (i > 0 || controls.isNotEmpty()) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            PluginActionRow(action.label) { vm.runPluginAction(action.key) }
+        }
+        if (edits) {
+            if (controls.isNotEmpty() || actions.isNotEmpty()) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            PluginActionRow(tr("Edit Layout")) { vm.startEditLayout() }
+        }
+    }
+}
+
+/**
+ * A plugin's own panel, while its action keeps it open: floating under the bar at the right, its
+ * title and Done, then its rows on a card as the Actions panel's are. A slider is told as it lets go,
+ * anything else at once.
+ */
+@Composable
+fun PluginPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
+    val panel = vm.pluginPanel ?: return
+    Popover(340.dp, 0.dp, modifier, side = ArrowSide.NONE) {
+        Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, end = 24.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(panel.title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+            Text(tr("Done"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.closePluginPanel() })
+        }
+        Column(Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 10.dp, top = 8.dp, end = 10.dp, bottom = 10.dp)) {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(Pc.ActionsGroup)) {
+                panel.rows.forEachIndexed { i, row ->
+                    if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                    when (row) {
+                        is PanelRow.Text -> Text(row.text, color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp))
+                        is PanelRow.Slider -> PanelSliderRow(row) { vm.touchPluginPanel(i, it) }
+                        is PanelRow.Switch -> ActionRowView(Toggle(row.label, row.on) { vm.touchPluginPanel(i, if (it) 1f else 0f) })
+                        is PanelRow.Choice -> PanelChoiceRow(row) { vm.touchPluginPanel(i, it.toFloat()) }
+                        is PanelRow.Button -> PluginActionRow(row.label) { vm.touchPluginPanel(i, 1f) }
+                        is PanelRow.Colours -> PanelColoursRow(row) { vm.touchPluginPanel(i, it.toFloat()) }
+                        is PanelRow.Keys -> PanelKeysRow(row) { vm.touchPluginPanel(i, 1f) }
+                        is PanelRow.Brushes -> PanelBrushesRow(vm, row) { vm.touchPluginPanel(i, it.toFloat()) }
+                        // one of its texture controls, as its card shows it (others show nothing)
+                        is PanelRow.Control -> vm.pluginList.flatMap { it.controls }.filterIsInstance<PluginControl.Texture>()
+                            .firstOrNull { it.control.key == row.key }?.let { PluginTextureRow(it.control, vm) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A panel a plugin draws itself, while it shows: floating under the bar at the right as its panels
+ * of rows do, its title and Done, then its picture ([DrawnPicture]), its touches and the size it is
+ * laid out at told to the plugin.
+ */
+@Composable
+fun DrawnPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
+    val panel = vm.drawnPanel ?: return
+    Popover(panel.width.dp + 20.dp, 0.dp, modifier, side = ArrowSide.NONE) {
+        Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, end = 24.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(panel.title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+            Text(tr("Done"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.closePluginPanel() })
+        }
+        Box(Modifier.padding(10.dp)) {
+            DrawnPicture(panel, { asset -> vm.drawnPanelImage(panel.plugin, asset) }, vm::sizeDrawnPanel, vm::touchDrawnPanel)
+        }
+    }
+}
+
+/**
+ * A panel of a plugin's own page, while it shows: floating under the bar at the right as its panels
+ * of rows do, its title and Done, then the page ([WebPanelPage]), its requests, navigation and
+ * messages through the view model.
+ */
+@Composable
+fun WebPanelView(vm: CanvasViewModel, modifier: Modifier = Modifier) {
+    val panel = vm.webPanel ?: return
+    val host = remember(vm) { webPanelHostOf(vm) }
+    Popover(panel.width.dp + 20.dp, 0.dp, modifier, side = ArrowSide.NONE) {
+        Box {
+            // touches on the panel around the page go nowhere else; the page's own reach the WebView
+            // (a parent consuming them would take them from it)
+            Box(Modifier.matchParentSize().pointerInput(Unit) { awaitEachGesture { awaitFirstDown().consume() } })
+            Column {
+                Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, end = 24.dp, top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(panel.title, color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+                    Text(tr("Done"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.closePluginPanel() })
+                }
+                Box(Modifier.padding(10.dp)) { WebPanelPage(host, panel) }
+            }
+        }
+    }
+}
+
+/** The view model's side of a web panel's page. */
+private fun webPanelHostOf(vm: CanvasViewModel) = object : WebPanelHost {
+    override fun request(url: String) = vm.webPanelRequest(url)
+
+    override fun navigates(url: String) = vm.webPanelNavigates(url)
+
+    override fun loading() = vm.webPanelLoading()
+
+    override fun loaded() = vm.webPanelLoaded()
+
+    override fun message(text: String) = vm.webPanelMessage(text)
+
+    override var runs: ((List<String>) -> Unit)?
+        get() = vm.webPanelRuns
+        set(value) {
+            vm.webPanelRuns = value
+        }
+}
+
+/** A slider on a plugin's panel: its value whole with whole steps, else to two places, then its unit. */
+@Composable
+private fun PanelSliderRow(row: PanelRow.Slider, onSet: (Float) -> Unit) {
+    var moved by remember(row) { mutableStateOf<Float?>(null) }
+    val value = moved ?: row.value
+    val whole = row.step >= 1f && row.step % 1f == 0f
+    val shown = (if (whole) value.roundToInt().toString() else String.format(java.util.Locale.ROOT, "%.2f", value)) + row.unit
+    SlideRow(
+        Slide(
+            row.label,
+            shown,
+            (value - row.least) / (row.most - row.least),
+            onDone = {
+                moved?.let(onSet)
+                moved = null
+            },
+            numeric = value.toDouble(), numericMin = row.least.toDouble(), numericMax = row.most.toDouble(),
+            numericDecimals = if (whole) 0 else 2, numericUnit = row.unit,
+            onNumeric = { typed ->
+                val stepped = if (row.step > 0f) row.least + ((typed.toFloat() - row.least) / row.step).roundToInt() * row.step else typed.toFloat()
+                moved = stepped.coerceIn(row.least, row.most)
+                moved?.let(onSet)
+                moved = null
+            },
+            onChange = { along ->
+                val to = row.least + along * (row.most - row.least)
+                val stepped = if (row.step > 0f) row.least + ((to - row.least) / row.step).roundToInt() * row.step else to
+                moved = stepped.coerceIn(row.least, row.most)
+            },
+        ),
+    )
+}
+
+/** A choice on a plugin's panel: its label, the one picked in blue; a tap picks the next. */
+@Composable
+private fun PanelChoiceRow(row: PanelRow.Choice, onPick: (Int) -> Unit) {
+    val count = row.options.size.coerceAtLeast(1)
+    Row(
+        Modifier.fillMaxWidth().height(44.dp).clickable { onPick((row.chosen.toInt() + 1) % count) }.padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Box(Modifier.weight(1f))
+        Text(row.options.getOrElse(row.chosen.toInt()) { "" }, color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+    }
+}
+
+/** A row of colours on a plugin's panel: its label, then each colour a disc, the one chosen ringed; a tap picks one. */
+@Composable
+private fun PanelColoursRow(row: PanelRow.Colours, onPick: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 16.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(end = 8.dp))
+        Box(Modifier.weight(1f))
+        row.colours.forEachIndexed { at, colour ->
+            val chosen = row.chosen?.toInt() == at
+            Box(Modifier.size(30.dp).clip(CircleShape).clickable { onPick(at) }, contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(24.dp).clip(CircleShape)
+                        .then(if (chosen) Modifier.border(2.dp, Pc.ActionsRow, CircleShape) else Modifier)
+                        .padding(if (chosen) 4.dp else 0.dp).clip(CircleShape)
+                        .background(Color(0xFF000000L or colour.toLong())),
+                )
+            }
+        }
+    }
+}
+
+/** A row of brushes on a plugin's panel: its label, then each brush's sample stroke in a disc, the one chosen ringed; a tap picks one. */
+@Composable
+private fun PanelBrushesRow(vm: CanvasViewModel, row: PanelRow.Brushes, onPick: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp)) {
+        Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            row.brushes.forEachIndexed { at, b ->
+                RingBrush(vm, b, row.chosen?.toInt() == at, 34.dp, Modifier) { onPick(at) }
+            }
+        }
+    }
+}
+
+/** A row of keys on a plugin's panel: its label, the keys at its end as a file control's name is; tapped as a button is. */
+@Composable
+private fun PanelKeysRow(row: PanelRow.Keys, onClick: () -> Unit) {
+    androidx.compose.ui.layout.Layout(
+        content = {
+            Text(row.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            Text(row.keys, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1)
+        },
+        modifier = Modifier.fillMaxWidth().height(44.dp).clickable(onClick = onClick).padding(horizontal = 16.dp),
+    ) { measurables, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val keys = measurables[1].measure(loose)
+        val (labelMost, keysAt) = keysRowPlaces(constraints.maxWidth, keys.width, 12.dp.roundToPx())
+        val label = measurables[0].measure(loose.copy(maxWidth = labelMost))
+        val height = constraints.maxHeight
+        layout(constraints.maxWidth, height) {
+            label.placeRelative(0, (height - label.height) / 2)
+            keys.placeRelative(keysAt, (height - keys.height) / 2)
+        }
+    }
+}
+
+/**
+ * Where a row of keys [width] px wide puts its parts: the keys ([keys] px) end where it ends, and
+ * its label has all the room before them but [gap] (none if the keys take it all), cut short only
+ * past that. The label's most width, and where the keys begin.
+ */
+internal fun keysRowPlaces(width: Int, keys: Int, gap: Int): Pair<Int, Int> {
+    val keysAt = (width - keys).coerceAtLeast(0)
+    return (keysAt - gap).coerceAtLeast(0) to keysAt
+}
+
+/** One of a plugin's actions on its card: its words in blue, run when tapped. */
+@Composable
+private fun PluginActionRow(label: String, onClick: () -> Unit) {
+    Box(Modifier.fillMaxWidth().height(44.dp).clickable(onClick = onClick).padding(horizontal = 16.dp), contentAlignment = Alignment.CenterStart) {
+        Text(label, color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+    }
+}
+
+/** A file control on a card (a sound or a picture): its label, then the name of what was picked and Clear, or Import; a tap on the row picks another. */
+@Composable
+private fun PluginFileRow(file: PluginFile, vm: CanvasViewModel) {
+    val picture = file.accepts == io.github.artcraftandroid.procraft.core.PluginFileKind.PICTURE
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { if (picture) vm.pickPluginPicture(file.key, it) else vm.pickPluginSound(file.key, it) }
+    }
+    Row(
+        Modifier.fillMaxWidth().height(44.dp).clickable { picker.launch(arrayOf(if (picture) "image/*" else "audio/*")) }.padding(start = 16.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(file.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Box(Modifier.weight(1f))
+        val chosen = file.chosen
+        if (chosen != null) {
+            Text(chosen, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).weight(1f, fill = false))
+            Text(tr("Clear"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.clearPluginFile(file.key) }.padding(start = 12.dp))
+        } else {
+            Text(tr("Import"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+        }
+    }
+}
+
+/** A folder picked for a plugin: its label, then Choose, or the folder's name and Clear; a tap opens the system's folder picker. */
+@Composable
+private fun PluginFolderRow(folder: io.github.artcraftandroid.procraft.core.PluginFolder, vm: CanvasViewModel) {
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { tree ->
+        tree?.let { vm.pickPluginFolder(folder.key, it) }
+    }
+    Row(
+        Modifier.fillMaxWidth().height(44.dp).clickable { runCatching { picker.launch(null) } }.padding(start = 16.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(folder.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+        Box(Modifier.weight(1f))
+        val chosen = folder.chosen
+        if (chosen != null) {
+            Text(chosen, color = Pc.SlideValue, fontSize = 15.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).weight(1f, fill = false))
+            Text(tr("Clear"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable { vm.clearPluginFile(folder.key) }.padding(start = 12.dp))
+        } else {
+            Text(tr("Choose"), color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+        }
+    }
+}
+
+/** Prefs' row switching to the phone interface (Pocket / Full). */
+
+/** A setting on a card named at every step: its label, the one chosen in blue; a tap opens a menu of them. */
+@Composable
+private fun PluginChoiceRow(slider: PluginSlider, choices: List<String>, onSet: (PluginSlider, Float) -> Unit) {
+    var open by remember(slider.key) { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().height(44.dp).clickable { open = true }.padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(slider.label, color = Pc.ActionsRow, fontSize = 17.sp, maxLines = 1)
+            Box(Modifier.weight(1f))
+            Text(pluginSliderShown(slider, slider.value), color = Pc.Accent, fontSize = 17.sp, maxLines = 1)
+        }
+        MenuPresence(open, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+            ChoiceMenu(
+                look,
+                choices, pluginSliderChosen(slider, slider.value).toInt(), offsetY = (-7).dp,
+                onPick = {
+                    onSet(slider, pluginSliderChoice(slider, it.toUInt()))
+                    open = false
+                },
+                onDismiss = { open = false },
+            )
+        }
+    }
+}
+
+/** A slider on a card: the row follows the finger, and the value goes in as it lets go, as what it sets may move the row itself, unless it is live. */
+@Composable
+private fun PluginSliderRow(slider: PluginSlider, onSet: (PluginSlider, Float) -> Unit) {
+    var moved by remember(slider.key) { mutableStateOf<Float?>(null) }
+    val value = moved ?: slider.value
+    SlideRow(
+        Slide(
+            slider.label,
+            pluginSliderShown(slider, value),
+            pluginSliderAlong(slider, value),
+            onDone = {
+                moved?.let { onSet(slider, it) }
+                moved = null
+            },
+            onChange = {
+                val to = pluginSliderAt(slider, it)
+                if (slider.live) onSet(slider, to) else moved = to
+            },
+        ),
+    )
+}
+
+/** The one screen that asks whether to import a plugin file: what it is, and what it can do. Also where a setting that has moved to a plugin is said, once. */
+@Composable
+fun PluginOfferAlert(vm: CanvasViewModel) {
+    Alert(
+        vm.movedNotice,
+        title = { tr("Now a plugin") },
+        message = { it },
+        action = tr("OK"),
+        onCancel = vm::movedNoticeRead,
+        onAction = { vm.movedNoticeRead() },
+        destructive = false,
+        alone = true,
+    )
+    Alert(
+        vm.safeModeOffer,
+        title = { tr("Start with plugins off?") },
+        message = { it.message },
+        action = tr("Turn Them Off"),
+        cancel = tr("Keep Them On"),
+        onCancel = { vm.answerSafeMode(false) },
+        onAction = { vm.answerSafeMode(true) },
+        destructive = false,
+    )
+    Alert(
+        vm.pluginOffer,
+        title = { it.name },
+        message = { it.message },
+        action = tr("Import"),
+        onCancel = vm::declinePlugin,
+        onAction = { vm.acceptPlugin() },
+        destructive = false,
+    )
+}
+
+/** The 32-bit build on a tablet that runs the 64-bit one: which to install instead, once a version. */
+@Composable
+fun WrongBuildAlert(vm: CanvasViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Alert(
+        Unit.takeIf { vm.wrongBuildNotice },
+        title = { tr("Use the 64-bit version") },
+        message = {
+            tr("This is ProCraft's 32-bit version, for older tablets. This tablet runs the 64-bit one, which newer Android expects: install the file ending in arm64.apk over this one, and your artworks stay.")
+        },
+        action = tr("Releases"),
+        cancel = tr("Later"),
+        onCancel = vm::wrongBuildNoticeRead,
+        onAction = {
+            vm.wrongBuildNoticeRead()
+            runCatching {
+                context.startActivity(
+                    android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(RELEASES_PAGE))
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        },
+        destructive = false,
+    )
+}
+
+/** Where each release's files are. */
+private const val RELEASES_PAGE = "https://github.com/bearcraft-studios/procraft/releases/latest"
+
+/** Choices as rows of a rounded group, the chosen one a full blue row. */
+/**
+ * The app's language: the system's, or one of its own, each named in itself. Picking one
+ * applies it at once and remakes the activity, so every label (the gallery's, the canvas's)
+ * is in it; the artwork open is kept, the view model outliving the remake.
+ */
+@Composable
+private fun LanguagePage(onBack: () -> Unit) {
+    val context = LocalContext.current
+    BackHandler(onBack = onBack)
+    Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+        }
+        Text(
+            if (tr("Language") == "Language") "Language" else tr("Language") + " / Language",
+            color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+        )
+    }
+    val choice = appLanguageChoice(context)
+    val tags = listOf<String?>(null) + APP_LANGUAGES
+    Column(Modifier.heightIn(max = 620.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+        ChoiceGroup(tags.map { it?.let { tag -> languageName(tag) } ?: tr("System default") }, tags.indexOf(choice).coerceAtLeast(0)) { i ->
+            if (tags[i] != choice) {
+                setAppLanguage(context, tags[i])
+                var c = context
+                while (c is android.content.ContextWrapper && c !is android.app.Activity) c = c.baseContext
+                (c as? android.app.Activity)?.recreate()
+            } else {
+                onBack()
+            }
+        }
+    }
+}
+
+/**
+ * Keyboard shortcuts, a page of the panel: the bound keys as they are now, an action tapped
+ * waiting for its new key (the next press binds it, Ctrl, Alt and Shift as held, or a modifier
+ * let go by itself), and the defaults restored in one tap. A binding that runs into keys
+ * already taken is asked about before it goes in ([CanvasViewModel.pendingKeyBinding]).
+ */
+@Composable
+private fun ShortcutsPage(vm: CanvasViewModel, onBack: () -> Unit) {
+    BackHandler { if (vm.capturingAction != null) vm.cancelCapture() else onBack() }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { vm.cancelCapture() }
+    }
+    Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+        }
+        Text(tr("Keyboard shortcuts"), color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+    Column(Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp)) {
+        Text(
+            tr("Tap an action, then press the new key. Ctrl, Alt and Shift can be part of it."),
+            color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
+        )
+        Text(
+            tr("A single Ctrl, Alt, Shift or Meta can be a key by itself."),
+            color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+        )
+        Group(
+            listOf(
+                Toggle(tr("Photoshop shortcut scheme"), vm.photoshopKeys) { vm.applyPhotoshopKeys(it) },
+            ),
+        )
+        Text(
+            tr("Photoshop's keys as a whole set: P pen, V move, M marquee, T text, G gradient, I eyedropper, H hand, Z zoom, Ctrl+T transform, Ctrl+Shift+N new layer, Ctrl+Shift+I invert selection, Alt+Delete fill. The keys below still work and can be changed."),
+            color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 14.dp),
+        )
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+            CustomKeyAction.entries.forEachIndexed { i, action ->
+                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+                val waiting = vm.capturingAction == action
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 52.dp)
+                        .then(if (waiting) Modifier.background(Pc.Accent.copy(alpha = 0.18f)) else Modifier)
+                        .clickable { vm.startCapture(action) }
+                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(customKeyActionLabel(action), color = Pc.ActionsRow, fontSize = 16.sp, modifier = Modifier.weight(1f).padding(end = 12.dp))
+                    Text(
+                        if (waiting) tr("Press a new key…") else keyBindingLabel(vm.keyBindings[action]),
+                        color = if (waiting) Pc.Accent else Pc.TabIdle,
+                        fontSize = 16.sp,
+                        fontWeight = if (waiting) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (vm.capturingAction != null) {
+            Text(
+                tr("Tap the action again, or press Back, to cancel."),
+                color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 14.dp),
+            )
+        }
+        Spacer(Modifier.height(20.dp))
+        Group(listOf(Act(tr("Restore default shortcuts")) { vm.resetKeyBindings() }))
+    }
+}
+
+@Composable
+private fun ChoiceGroup(choices: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
+        choices.forEachIndexed { i, label ->
+            if (i > 0 && i != chosen && i - 1 != chosen) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            Box(
+                Modifier.fillMaxWidth().height(42.dp).background(if (i == chosen) Pc.Accent else Color.Transparent).clickable { onPick(i) }.padding(start = 16.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(label, color = if (i == chosen) Color.White else Pc.PanelTitle, fontSize = 17.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** Rows in a rounded group, a line between them (not between sliders). */
+@Composable
+private fun Group(rows: List<ActionRow>) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        rows.forEachIndexed { i, row ->
+            if (i > 0 && !(row is Slide && rows[i - 1] is Slide)) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
+            if (row is Slide) SlideRow(row) else ActionRowView(row)
+        }
+    }
+}
+
+/**
+ * Pressure and Smoothing, a page of the panel: the app's stabilization, motion filtering and its
+ * expression, Tip Attachment, the pressure curve every stroke goes through, and Reset all.
+ */
+@Composable
+private fun PressurePage(vm: CanvasViewModel, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    Row(Modifier.padding(start = 8.dp, top = 12.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(44.dp, 34.dp).clickable(onClick = onBack), contentAlignment = Alignment.Center) {
+            Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+        }
+        Text(tr("Pressure & Smoothing"), color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+    Column(Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 13.dp)) {
+        Group(
+            listOf(
+                Slide(tr("Stabilization"), percent(vm.inputStabilization), vm.inputStabilization, 64.dp) { vm.changeInput(stabilization = it) },
+                Slide(tr("Motion Filtering"), percent(vm.inputMotionFiltering), vm.inputMotionFiltering, 64.dp) { vm.changeInput(motion = it) },
+                Slide(tr("Motion Filtering Expression"), percent(vm.inputMotionExpression), vm.inputMotionExpression, 64.dp) { vm.changeInput(expression = it) },
+            ),
+        )
+        Spacer(Modifier.height(16.dp))
+        // with no filtering it has nothing to do
+        val tipChange: ((Boolean) -> Unit)? = if (vm.inputMotionFiltering > 0f) ({ on -> vm.changeInput(tipAttached = on) }) else null
+        Group(listOf(Toggle(tr("Tip Attachment"), vm.inputTipAttached, onChange = tipChange)))
+        Spacer(Modifier.height(24.dp))
+        Text(tr("App Pressure Sensitivity"), color = Pc.SlideLabel, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 13.dp).height(19.dp))
+        Box(Modifier.padding(horizontal = 7.dp).fillMaxWidth().aspectRatio(1f).background(CurveFill)) {
+            PressureCurve(vm.inputCurve, Modifier.fillMaxSize(), grid = CurveGrid, edge = CurveEdge, line = CurveLine) { vm.changeInput(curve = it) }
+        }
+        Spacer(Modifier.height(27.dp))
+        Group(listOf(Act(tr("Reset all")) { vm.resetInput() }))
+    }
+}
+
+/** A slider row: the name and value on top, the bar under them; drag or tap along it. */
+@Composable
+private fun SlideRow(row: Slide) {
+    val change by rememberUpdatedState(row.onChange)
+    val done by rememberUpdatedState(row.onDone)
+    var typing by remember { mutableStateOf(false) }
+    // the track between the − and ＋ step buttons
+    val inset = 52.dp
+    Box(
+        Modifier.fillMaxWidth().height(row.tall)
+            .pointerInput(Unit) {
+                val insetPx = inset.toPx()
+                fun at(x: Float) = ((x - insetPx) / (size.width - 2f * insetPx)).coerceIn(0f, 1f)
+                detectTapGestures {
+                    change(at(it.x))
+                    done()
+                }
+            }
+            .pointerInput(Unit) {
+                val insetPx = inset.toPx()
+                fun at(x: Float) = ((x - insetPx) / (size.width - 2f * insetPx)).coerceIn(0f, 1f)
+                detectHorizontalDragGestures(onDragStart = { change(at(it.x)) }, onDragEnd = { done() }, onDragCancel = { done() }) { c, _ ->
+                    c.consume()
+                    change(at(c.position.x))
+                }
+            }
+            .drawBehind {
+                val insetPx = inset.toPx()
+                val y = size.height - 17.5.dp.toPx()
+                val h = 3.dp.toPx()
+                val x = insetPx + row.fraction.coerceIn(0f, 1f) * (size.width - 2f * insetPx)
+                drawRect(Pc.SlideTrack, Offset(insetPx, y - h / 2f), Size(size.width - 2f * insetPx, h))
+                drawRect(Pc.Accent, Offset(insetPx, y - h / 2f), Size(x - insetPx, h))
+                val knob = Size(16.dp.toPx(), 10.dp.toPx())
+                drawRoundRect(Color.White, Offset(x - knob.width / 2f, y - knob.height / 2f), knob, CornerRadius(knob.height / 2f))
+            },
+    ) {
+        Text(row.label, color = Pc.SlideLabel, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 9.dp))
+        // the value: a tap types it exactly
+        Text(
+            row.value, color = Pc.SlideValue, fontSize = 17.sp, maxLines = 1,
+            modifier = Modifier.align(Alignment.TopEnd).padding(end = 12.dp, top = 4.dp)
+                .clip(RoundedCornerShape(8.dp)).clickable { typing = true }.padding(horizontal = 7.dp, vertical = 5.dp),
+        )
+        StepButton("−", { change((row.fraction - 0.01f).coerceIn(0f, 1f)); done() }, Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 3.dp), size = 30.dp)
+        StepButton("+", { change((row.fraction + 0.01f).coerceIn(0f, 1f)); done() }, Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 3.dp), size = 30.dp)
+    }
+    if (typing) {
+        NumberInputDialog(
+            title = row.label,
+            initial = row.numeric ?: (row.fraction * 100f).toDouble(),
+            min = row.numericMin, max = row.numericMax,
+            decimals = row.numericDecimals, unit = row.numericUnit,
+            onConfirm = { typed ->
+                if (row.onNumeric != null) row.onNumeric.invoke(typed)
+                else {
+                    change((typed / 100.0).toFloat().coerceIn(0f, 1f))
+                    done()
+                }
+            },
+            onDismiss = { typing = false },
+        )
+    }
+}
+
+/** How far a row with a private action slides open, that action's button and its look. */
+private val PrivateSlide = 248.dp
+private val PrivateWidth = 245.dp
+private val PrivateFill get() = if (Pc.proShop && !Pc.light) Color(0xFF27334A) else Color(0xFF454545)
+private val PrivateInk get() = if (Pc.proShop && !Pc.light) Color(0xFF9EADC3) else Color(0xFFA8A8A8)
+/**
+ * A row that a swipe to the left slides open, its private action's button ([label], doing [onPrivate]; dimmed
+ * without one) coming in from the right; let go past halfway it stays open. A tap on the row closes it again. The
+ * swipe is told from the list's scroll as the brushes' are ([detectRowSwipe]).
+ */
+@Composable
+internal fun PrivateSwipe(label: String, onPrivate: (() -> Unit)?, content: @Composable () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val slide = remember { androidx.compose.animation.core.Animatable(0f) }
+    val full = with(androidx.compose.ui.platform.LocalDensity.current) { PrivateSlide.toPx() }
+    fun settle(open: Boolean) {
+        scope.launch { slide.animateTo(if (open) full else 0f, Motion.swipeSettle()) }
+    }
+    Box(
+        Modifier.fillMaxWidth().height(44.dp).clipToBounds()
+            .pointerInput(full) {
+                detectRowSwipe(
+                    onDragEnd = { settle(slide.value > full / 2f) },
+                    onDragCancel = { settle(false) },
+                ) { c, dx ->
+                    c.consume()
+                    scope.launch { slide.snapTo((slide.value - dx).coerceIn(0f, full)) }
+                }
+            },
+    ) {
+        Box(Modifier.fillMaxSize().graphicsLayer { translationX = -slide.value }) { content() }
+        if (slide.value > 0f) {
+            Box(Modifier.matchParentSize().clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) { settle(false) })
+            Box(
+                Modifier.align(Alignment.CenterEnd).width(PrivateWidth).fillMaxHeight()
+                    .graphicsLayer { translationX = full - slide.value }
+                    .clip(RoundedCornerShape(13.dp)).background(PrivateFill)
+                    .then(
+                        onPrivate?.let { act ->
+                            Modifier.clickable {
+                                scope.launch { slide.snapTo(0f) }
+                                act()
+                            }
+                        } ?: Modifier,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, color = if (onPrivate != null) PrivateInk else Pc.ActionsDisabled, fontSize = 17.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActionRowView(row: ActionRow) {
+    if (row is Act && row.private != null) {
+        PrivateSwipe(row.private, row.onPrivate) { ActionRowContent(row) }
+    } else {
+        ActionRowContent(row)
+    }
+}
+
+@Composable
+private fun ActionRowContent(row: ActionRow) {
+    val enabled = when (row) {
+        is Act -> row.onClick != null
+        is Toggle -> row.onChange != null
+        is Heading, is Slide -> true
+    }
+    // a button row turns blue while it is held, its text white
+    val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val lit = animateHighlight(heldOf(touch))
+    val ink = androidx.compose.ui.graphics.lerp(if (enabled || (row is Toggle && row.fixed)) Pc.ActionsRow else Pc.ActionsDisabled, Color.White, lit)
+    Row(
+        Modifier.fillMaxWidth().height(44.dp)
+            .then(if (lit > 0f) Modifier.background(Pc.Accent.copy(alpha = lit)) else Modifier)
+            .then(if (row is Act && row.onClick != null) Modifier.clickable(touch, indication = null, onClick = row.onClick) else Modifier)
+            .then(if (row is Toggle && row.onChange != null) Modifier.clickable { row.onChange.invoke(!row.checked) } else Modifier)
+            .padding(start = 16.dp, end = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        when (row) {
+            is Heading -> Text(row.label, color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            is Act -> {
+                Text(row.label, color = ink, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                row.value?.let { Text(it, color = androidx.compose.ui.graphics.lerp(Pc.TabIdle, Color.White, lit), fontSize = 15.sp, modifier = Modifier.padding(end = 8.dp)) }
+            }
+            is Toggle -> {
+                Text(row.label, color = ink, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                Switch(row.checked, enabled)
+            }
+            is Slide -> SlideRow(row)
+        }
+    }
+}
+
+/**
+ * A 63 × 28 switch: a blue track when on, grey when off, with a white knob. Flipped, the knob swells
+ * into a clear lens as it slides across, the track's colour fading under it, then settles white.
+ */
+@Composable
+internal fun Switch(checked: Boolean, enabled: Boolean, fixedTrack: Color = Pc.SwitchFixed, fixedKnob: Color = Pc.SwitchFixedKnob, offTrack: Color = Pc.SwitchOff) {
+    val on = androidx.compose.animation.core.animateFloatAsState(if (checked) 1f else 0f, Motion.switchKnob(), label = "knob").value
+    val lens = remember { androidx.compose.animation.core.Animatable(0f) }
+    var flipped by remember { mutableStateOf(false) }
+    LaunchedEffect(checked) {
+        // not when it is first shown
+        if (!flipped) {
+            flipped = true
+            return@LaunchedEffect
+        }
+        lens.animateTo(1f, Motion.switchSwell())
+        kotlinx.coroutines.delay(Motion.SWITCH_HOLD_MS)
+        lens.animateTo(0f, Motion.switchSettle())
+    }
+    val g = lens.value
+    val track = if (!enabled) fixedTrack else androidx.compose.ui.graphics.lerp(offTrack, Pc.Accent, on)
+    // not clipped to the track: the swollen knob spills over it
+    Box(Modifier.size(63.dp, 28.dp)) {
+        Box(Modifier.matchParentSize().clip(CircleShape).background(track))
+        Box(
+            Modifier.offset(x = 2.dp + 22.dp * on, y = 2.dp).size(37.dp, 24.dp)
+                .graphicsLayer {
+                    scaleX = 1f + Motion.SWITCH_SWELL_X * g
+                    scaleY = 1f + Motion.SWITCH_SWELL_Y * g
+                }
+                .clip(CircleShape)
+                .background((if (enabled) Color.White else fixedKnob).copy(alpha = 1f - 0.7f * g))
+                .border(1.dp, Color.White.copy(alpha = 0.55f * g), CircleShape),
+        )
+    }
+}
+
+
+private fun versionName(context: Context): String =
+    io.github.artcraftandroid.procraft.shownVersion(
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
+    )
+
+private fun licences(context: Context): String {
+    fun asset(name: String) = runCatching { context.assets.open(name).bufferedReader().use { it.readText() } }.getOrDefault("")
+    return "ProShop C (the C stands for Craft) is a modified version of ProCraft (https://github.com/bearcraft-studios/procraft), " +
+        "licensed under MIT OR Apache-2.0 (at your option). The full licence texts follow.\n\n" +
+        "MIT License\n\n${asset("LICENSE-MIT.txt")}\n\nApache License 2.0\n\n${asset("LICENSE-APACHE.txt")}\n\n" +
+        "The interface font is Inter, by The Inter Project Authors.\n\n${asset("fonts/Inter-OFL.txt")}\n\n" +
+        "The Traditional Chinese interface font is ChiuKong Gothic CL, under the SIL Open Font License 1.1.\n\n${asset("fonts/ChiuKongCL-OFL.txt")}\n\n" +
+        "The Simplified Chinese, Japanese and Korean interface fonts are Noto Sans CJK subsets, under the SIL Open Font License 1.1.\n\n${asset("fonts/NotoSansCJK-OFL.txt")}\n\n" +
+        "The app keeps Lucide icons (lucide.dev), by Lucide Icons and Contributors.\n\n${asset("icons/LICENSE-lucide.txt")}"
+}
+
+/**
+ * [shareFiles] for an export just made: a share sheet that can't be shown (the system refusing so
+ * many files, say) is said in the log and told, never dropped without a word (the export seemed to
+ * end in nothing).
+ */
+internal fun offerToShare(vm: CanvasViewModel, context: Context, files: List<File>, mime: String) {
+    runCatching { shareFiles(context, files, mime) }.onFailure {
+        io.github.artcraftandroid.procraft.AppLog.e("ProCraft", "offering ${files.size} exported files ($mime, ${files.sumOf { f -> f.length() }} bytes) to share", it)
+        vm.showNotice(SHARE_NOT_OFFERED, warning = true)
+    }
+}
+
+/** What is said when an export was made but the share sheet couldn't be shown. */
+internal val SHARE_NOT_OFFERED get() = tr("The file was exported, but it couldn't be offered to other apps.")
+
+/**
+ * [send] made readable by whichever app the share sheet hands it to. The grant flag alone
+ * covers only the intent's data and clip data, not EXTRA_STREAM, and the chooser wrapping
+ * [send] needs the flag too: without the clip, some receivers (Drive on HyperOS, say) were
+ * let create the file but not read it, leaving a 0-byte upload of a file that was whole here.
+ */
+private fun grantRead(context: Context, send: Intent, uris: List<Uri>): Intent {
+    val clip = ClipData.newUri(context.contentResolver, "ProCraft", uris.first())
+    uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+    return send.apply { setClipData(clip); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+}
+
+/** Offers [files] to other apps through the share sheet. */
+internal fun shareFiles(context: Context, files: List<File>, mime: String) {
+    if (files.size == 1) return shareFile(context, files[0], mime)
+    val uris = ArrayList(files.map { FileProvider.getUriForFile(context, context.packageName + ".files", it) })
+    val send = grantRead(
+        context,
+        Intent(Intent.ACTION_SEND_MULTIPLE).setType(mime).putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris),
+        uris,
+    )
+    context.startActivity(shareSheet(context, send, files, mime))
+}
+
+/** What is said when the log couldn't be made ready to share (the storage full, say). */
+internal val LOG_NOT_READY get() = tr("The log couldn't be made ready to share.")
+
+/**
+ * The app's log made ready to share (off the main thread, in [scope]) and offered through the share
+ * sheet: Help's Share log, the gallery's question about an artwork that closed the app, and the
+ * app's own settings page. [failed] hears when it couldn't be made ready.
+ */
+internal fun shareLog(context: Context, scope: kotlinx.coroutines.CoroutineScope, failed: () -> Unit) {
+    scope.launch {
+        val log = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { io.github.artcraftandroid.procraft.AppLog.toShare(context) }
+        if (log == null) failed() else runCatching { shareFile(context, log, "text/plain") }
+    }
+}
+
+/** Offers [file] to other apps through the share sheet. */
+internal fun shareFile(context: Context, file: File, mime: String) {
+    val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
+    val send = grantRead(
+        context,
+        Intent(Intent.ACTION_SEND).setType(mime)
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .putExtra(Intent.EXTRA_TITLE, file.name),
+        listOf(uri),
+    )
+    context.startActivity(shareSheet(context, send, listOf(file), mime))
+}
+
+/**
+ * The share sheet for [send], with saving [files] to the device always among its choices, and to
+ * the gallery too for pictures and videos.
+ */
+private fun shareSheet(context: Context, send: Intent, files: List<File>, mime: String): Intent {
+    fun ours(intent: Intent, label: String) =
+        android.content.pm.LabeledIntent(intent, context.packageName, label, io.github.artcraftandroid.procraft.R.mipmap.ic_launcher)
+    val gallery = ours(io.github.artcraftandroid.procraft.SaveToGalleryActivity.intent(context, files, mime), tr("Save to Gallery"))
+        .takeIf { io.github.artcraftandroid.procraft.savesToGallery(mime) }
+    val save = ours(io.github.artcraftandroid.procraft.SaveToDeviceActivity.intent(context, files, mime), tr("Save to device"))
+    val choices = listOfNotNull(gallery, save).toTypedArray<android.os.Parcelable>()
+    // the flag (and the clip it covers) on the chooser as well as on [send]: the chooser is
+    // the intent actually started, and some sheets pass on only what it carries
+    return Intent.createChooser(send, null).apply {
+        putExtra(Intent.EXTRA_INITIAL_INTENTS, choices)
+        setClipData(send.clipData)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+}

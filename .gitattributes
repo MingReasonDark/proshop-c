@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.webp binary
+*.ttf binary
+*.usdz binary
+*.usdc binary
+*.usd binary
+*.hdr binary
+*.procraft-plugin binary
+*.brushset binary
+assets/brushes/quick-look.zip filter=lfs diff=lfs merge=lfs -text

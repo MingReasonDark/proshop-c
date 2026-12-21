@@ -1,0 +1,346 @@
+package io.github.artcraftandroid.procraft
+
+import android.content.Context
+import android.os.Bundle
+import androidx.activity.compose.setContent
+import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
+import io.github.artcraftandroid.procraft.canvas.keptPlugins
+import io.github.artcraftandroid.procraft.canvas.wideColorByDefault
+import io.github.artcraftandroid.procraft.core.languageChoices
+import io.github.artcraftandroid.procraft.core.languageChosen
+import io.github.artcraftandroid.procraft.ui.MenuPlace
+import io.github.artcraftandroid.procraft.ui.Pc
+import io.github.artcraftandroid.procraft.ui.Switch
+import io.github.artcraftandroid.procraft.ui.fittedInterfaceSize
+import io.github.artcraftandroid.procraft.ui.dragScroll
+import io.github.artcraftandroid.procraft.ui.kineticVerticalScroll
+import io.github.artcraftandroid.procraft.ui.rememberScrollEdges
+import io.github.artcraftandroid.procraft.ui.rememberScrollFling
+
+/**
+ * The app's own settings, apart from the canvas: what Android's page for the app links to as its
+ * settings, and Help's Advanced settings opens (Pocket's by that link). The canvas reads them again
+ * when it comes back. An AppCompat activity, for its Language row ([AppLanguage]): picking a
+ * language makes it again in that one.
+ */
+class SettingsActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("interface", Context.MODE_PRIVATE)
+        val plugins = keptPlugins(this, prefs)
+        Pc.accentGiven = Pc.accentOf(plugins)
+        setContent {
+            val size = fittedInterfaceSize(plugins)
+            val density = LocalDensity.current
+            // left to right in every language, as the app is
+            CompositionLocalProvider(
+                LocalDensity provides Density(density.density * size, density.fontScale),
+                androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr,
+            ) {
+                SettingsScreen(prefs) { finish() }
+            }
+        }
+    }
+}
+
+private val Back get() = if (Pc.proShop && !Pc.light) Color(0xFF0D141F) else Color(0xFF000000)
+private val Group get() = if (Pc.proShop && !Pc.light) Color(0xFF141C28) else Color(0xFF1C1C1E)
+private val Ink = Color(0xFFFFFFFF)
+private val Dim get() = if (Pc.proShop && !Pc.light) Color(0xFF73849C) else Color(0xFF8E8E93)
+private val Line get() = if (Pc.proShop && !Pc.light) Color(0xFF212D3F) else Color(0xFF38383A)
+private val Blue get() = Pc.tinted(Color(0xFF0A84FF))
+
+/** A row of the page. */
+private sealed class Setting
+
+/** A switch: its key in the preferences, its name, what it does, and where it starts. */
+private class Toggle(val key: String, val label: String, val detail: String, val default: Boolean) : Setting()
+
+/** A slider from [min] to [max]. */
+private class Amount(val key: String, val detail: String, val min: Float, val max: Float, val default: Float) : Setting()
+
+/** One of [options] (kept by its index). */
+private class Choice(val key: String, val label: String, val options: List<String>, val default: Int) : Setting()
+
+/** The app's language: System, or one picked for the app alone ([AppLanguage]). */
+private object Language : Setting()
+
+/** The groups of rows, each with its heading (none for "") */
+private val Groups: List<Pair<String, List<Setting>>> get() = listOf(
+    // the app's language first, as a system's own page for an app puts it
+    "" to listOf(Language),
+    "" to listOf(
+        Toggle(CanvasViewModel.ORIENTATION_MEMORY, tr("Canvas Orientation Memory"), tr("An artwork opens zoomed and turned as it was left."), true),
+        Toggle(CanvasViewModel.FIT_INSIDE, tr("Fit Canvas Inside Interface"), tr("A fitted canvas keeps clear of the top bar and the sidebar."), false),
+    ),
+    "" to listOf(
+        Toggle(CanvasViewModel.NO_TIME_LAPSE, tr("Disable Time-lapse"), tr("New artworks don't record their time-lapse."), false),
+        Toggle(CanvasViewModel.SIMPLIFIED_UNDOS, tr("Simplified Undos"), tr("Strokes made in an adjustment undo together once it is left."), true),
+        Toggle(CanvasViewModel.KEEP_OFF_CANVAS, tr("Keep Paint Moved Off Canvas"), tr("Paint moved past the canvas's edge stays with its layer, to bring back later. Off, it is cut off."), false),
+    ),
+    tr("Maximum Speed Distance") to listOf(
+        Amount(CanvasViewModel.SPEED_DISTANCE, tr("How far the pen moves before a brush's speed dynamics count it as fast."), 0.25f, 1f, 1f),
+    ),
+    tr("Drag and Drop export") to listOf(
+        Choice(CanvasViewModel.DRAG_FORMAT, tr("Preferred file format"), CanvasViewModel.DRAG_FORMATS, 0),
+        Choice(CanvasViewModel.DRAG_IMAGE_FORMAT, tr("Preferred image format"), CanvasViewModel.DRAG_IMAGE_FORMATS, 0),
+    ),
+    tr("Accessibility") to listOf(
+        Toggle(CanvasViewModel.SINGLE_TOUCH_COMPANION, tr("Single Touch Gestures Companion"), tr("A floating bar of undo, redo, zoom, move and fit for one finger."), false),
+        Toggle(CanvasViewModel.COLOR_NAMES, tr("Color Description Notifications"), tr("A message names the colour once it stops changing."), false),
+        Toggle(CanvasViewModel.FEEDBACK_SOUNDS, tr("Feedback Sounds"), tr("Undo, redo, tools and panels click as they are used."), false),
+        Toggle(
+            CanvasViewModel.TAP_ASSISTANCE, tr("Tap Assistance - Initial Touch Location Support"),
+            tr("A tap lands where the finger first touched, even if it drifts before lifting."), false,
+        ),
+    ),
+    tr("Display") to listOf(
+        Toggle(
+            CanvasViewModel.WIDE_COLOR, tr("Wide Color"),
+            tr("Display P3 canvases show their brightest colors. Turn off if the bars blur or colors look dull on this screen."),
+            wideColorByDefault(),
+        ),
+    ),
+)
+
+@Composable
+private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () -> Unit) {
+    var licences by remember { mutableStateOf(false) }
+    if (licences) return Licences { licences = false }
+    Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().kineticVerticalScroll(rememberScrollState()).padding(24.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("ProShop C"), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(tr("Done"), color = Blue, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
+            }
+            // ProShop is a fork: whose open-source work it is built on, and under what licence
+            Text(tr("ProShop C (the C stands for Craft) is a modified version based on the official ProCraft 0.0.9-beta release. It is not an official ProCraft release.\n\nOriginal project: ProCraft by Mewtewpew, https://github.com/bearcraft-studios/procraft\nLicence: MIT OR Apache-2.0 (at your option).\n\nApp icon: a brush stroke curved into a C, made for this modified version.\n\nPhotoshop-style features were added to this modified version by reference to PhotoCraft (https://github.com/storytold/photocraft), a separate project by a different developer.\n\nChanges in this modified version: Traditional and Simplified Chinese localisation; a ProShop C interface style (with the original interface kept); a new app icon; and added features, including Photoshop-style layer effects, smart and vector layers, a pen tool, content-aware fill, a filter gallery, guides and keyboard shortcuts.\n\nThis modified version was made with AI assistance.\n\nThe full MIT and Apache-2.0 licence texts are under Licences."), color = Dim, fontSize = 14.sp, lineHeight = 20.sp, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp))
+            for ((heading, rows) in Groups) {
+                Text(heading.uppercase(), color = Dim, fontSize = 13.sp, modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 6.dp))
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Group)) {
+                    rows.forEachIndexed { i, s ->
+                        if (i > 0) Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Line))
+                        when (s) {
+                            is Toggle -> ToggleRow(prefs, s)
+                            is Amount -> AmountRow(prefs, s)
+                            is Choice -> ChoiceRow(prefs, s)
+                            Language -> LanguageRow()
+                        }
+                    }
+                }
+            }
+            // the licences of what the app is made with; and the app's log to share, with no canvas
+            // to open for Help's (an artwork that closes the app as it opens, say)
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val scope = androidx.compose.runtime.rememberCoroutineScope()
+            Column(Modifier.padding(top = 24.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Group)) {
+                Row(Modifier.fillMaxWidth().clickable { licences = true }.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("Licenses"), color = Ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Text("›", color = Dim, fontSize = 20.sp)
+                }
+                Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Line))
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        io.github.artcraftandroid.procraft.ui.shareLog(context, scope) {
+                            android.widget.Toast.makeText(context, io.github.artcraftandroid.procraft.ui.LOG_NOT_READY, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    }.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("Share Log"), color = Blue, fontSize = 17.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(prefs: android.content.SharedPreferences, s: Toggle) {
+    var on by remember { mutableStateOf(prefs.getBoolean(s.key, s.default)) }
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            on = !on
+            prefs.edit().putBoolean(s.key, on).apply()
+        }.padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(s.label, color = Ink, fontSize = 17.sp)
+            Text(s.detail, color = Dim, fontSize = 13.sp)
+        }
+        Switch(on, enabled = true)
+    }
+}
+
+@Composable
+private fun AmountRow(prefs: android.content.SharedPreferences, s: Amount) {
+    var value by remember { mutableFloatStateOf(prefs.getFloat(s.key, s.default)) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        // a thin track and a round knob; dragged anywhere along it
+        val thumb = 14.dp
+        Canvas(
+            Modifier.fillMaxWidth().height(44.dp).pointerInput(s) {
+                val r = thumb.toPx()
+                fun at(x: Float) = s.min + ((x - r) / (size.width - 2 * r)).coerceIn(0f, 1f) * (s.max - s.min)
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    value = at(down.position.x)
+                    drag(down.id) {
+                        value = at(it.position.x)
+                        it.consume()
+                    }
+                    prefs.edit().putFloat(s.key, value).apply()
+                }
+            },
+        ) {
+            val r = thumb.toPx()
+            val y = size.height / 2
+            val x = r + (size.width - 2 * r) * (value - s.min) / (s.max - s.min)
+            drawLine(Line, Offset(r, y), Offset(size.width - r, y), 4.dp.toPx(), StrokeCap.Round)
+            drawLine(Blue, Offset(r, y), Offset(x, y), 4.dp.toPx(), StrokeCap.Round)
+            drawCircle(Ink, r, Offset(x, y))
+        }
+        Text(s.detail, color = Dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 4.dp))
+    }
+}
+
+@Composable
+private fun ChoiceRow(prefs: android.content.SharedPreferences, s: Choice) {
+    var chosen by remember { mutableStateOf(prefs.getInt(s.key, s.default).coerceIn(s.options.indices)) }
+    PickRow(s.label, s.options, chosen) { i ->
+        chosen = i
+        prefs.edit().putInt(s.key, i).apply()
+    }
+}
+
+/**
+ * Language: System, then each language the app is in, named in itself. A pick shows at once (the
+ * page is made again in it) and is the app's from then on, as Android's own setting for the app.
+ */
+@Composable
+private fun LanguageRow() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val choices = remember { languageChoices() }
+    val options = remember(choices) { listOf(tr("System")) + choices.map { it.name } }
+    var chosen by remember { mutableStateOf(languageChosen(pickedLanguage(context))?.toInt()?.plus(1) ?: 0) }
+    PickRow(tr("Language"), options, chosen) { i ->
+        if (i == chosen) return@PickRow
+        chosen = i
+        AppLanguage.pick(context, choices.getOrNull(i - 1)?.tag)
+    }
+}
+
+/** A row naming a choice, its option [chosen] of [options] beside it, which opens a menu of them under it. */
+@Composable
+private fun PickRow(label: String, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
+        // the menu opens under the value
+        Box {
+            Text(options.getOrElse(chosen) { "" }, color = Dim, fontSize = 17.sp)
+            if (open) {
+                val position = remember { MenuPlace { anchor, size -> IntOffset(anchor.right - size.width, anchor.bottom) } }
+                // a long menu (the languages) opens scrolled to the chosen option, two rows above it in sight
+                val scrolled = with(LocalDensity.current) { (48.dp * (chosen - 2).coerceAtLeast(0)).roundToPx() }
+                Popup(position, onDismissRequest = { open = false }, properties = PopupProperties(focusable = true)) {
+                    Surface(color = Group, shape = RoundedCornerShape(4.dp), shadowElevation = 3.dp) {
+                        Column(Modifier.widthIn(min = 112.dp, max = 280.dp).heightIn(max = 320.dp)
+                            .kineticVerticalScroll(rememberScrollState(scrolled)).padding(vertical = 8.dp)) {
+                            options.forEachIndexed { i, name ->
+                                DropdownMenuItem(
+                                    text = { Text(name, color = if (i == chosen) Blue else Ink, fontSize = 17.sp) },
+                                    onClick = {
+                                        open = false
+                                        onPick(i)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The licences of what the app is made with: the interface font's and icons', then the third-party
+ * software's (assets/licenses.txt, written by tools/licenses.py), a paragraph a row.
+ */
+@Composable
+private fun Licences(onBack: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val paragraphs = remember {
+        fun asset(name: String) = runCatching { context.assets.open(name).bufferedReader().use { it.readText() } }.getOrDefault("")
+        val gap = "\n\n"
+        val text = "ProShop C (the C stands for Craft) is a modified version of ProCraft (https://github.com/bearcraft-studios/procraft), licensed under MIT OR Apache-2.0 (at your option). The full licence texts follow." + gap +
+            "MIT License" + gap + asset("LICENSE-MIT.txt").trim() + gap +
+            "Apache License 2.0" + gap + asset("LICENSE-APACHE.txt").trim() + gap +
+            tr("The interface font is Inter, by The Inter Project Authors, under the SIL Open Font License 1.1.") + gap +
+            asset("fonts/Inter-OFL.txt").trim() + gap +
+            "The app keeps Lucide icons (lucide.dev), by Lucide Icons and Contributors, under the ISC License." + gap +
+            asset("icons/LICENSE-lucide.txt").trim() + gap + asset("licenses.txt")
+        text.split(gap).map { it.trimEnd() }.filter { it.isNotBlank() }
+    }
+    androidx.activity.compose.BackHandler(onBack = onBack)
+    Box(Modifier.fillMaxSize().background(Back).safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+        val dragState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.foundation.lazy.LazyColumn(
+            Modifier.dragScroll(dragState).widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 24.dp),
+            state = dragState,
+            flingBehavior = rememberScrollFling(),
+            overscrollEffect = rememberScrollEdges(),
+        ) {
+            item {
+                Text(tr("‹ Settings"), color = Blue, fontSize = 17.sp, modifier = Modifier.padding(top = 24.dp).clickable(onClick = onBack).padding(vertical = 8.dp))
+                Text(tr("Licenses"), color = Ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 8.dp, bottom = 16.dp))
+            }
+            items(paragraphs.size) { i -> Text(paragraphs[i], color = Dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 12.dp)) }
+        }
+    }
+}

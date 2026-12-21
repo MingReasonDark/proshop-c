@@ -1,0 +1,288 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Save to Gallery on Android 8 and 9, which write into the shared Pictures and Movies
+         folders only with this; later versions need nothing to add to the media store -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!-- Plugins' HTTP requests (docs/plugins/v2.md): only a plugin someone turned on, with
+         Restricted mode off, makes one; the app itself goes online for nothing -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:name=".ProCraftApplication"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:largeHeap="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:localeConfig="@xml/procraft_locales"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="false"
+        android:theme="@style/Theme.ProCraft">
+
+        <!-- configuration changes are handled in place: the canvas and its GPU state stay -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustNothing">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- a file opened with the app, or shared to it: artworks, packages and pictures go to the gallery -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/x-photoshop" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-zip" />
+            </intent-filter>
+            <!-- our own kinds of file by their names, whatever type the file manager gives them
+                 (often none known for these), or none at all -->
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathSuffix=".procreate" />
+                <data android:pathPattern=".*\\.procreate" />
+                <data android:pathPattern=".*\\..*\\.procreate" />
+                <data android:pathSuffix=".procraft" />
+                <data android:pathPattern=".*\\.procraft" />
+                <data android:pathPattern=".*\\..*\\.procraft" />
+                <data android:pathSuffix=".procraft-plugin" />
+                <data android:pathPattern=".*\\.procraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
+                <data android:pathSuffix=".procraftplugin" />
+                <data android:pathPattern=".*\\.procraftplugin" />
+                <data android:pathPattern=".*\\..*\\.procraftplugin" />
+                <data android:pathSuffix=".brush" />
+                <data android:pathPattern=".*\\.brush" />
+                <data android:pathPattern=".*\\..*\\.brush" />
+                <data android:pathSuffix=".brushset" />
+                <data android:pathPattern=".*\\.brushset" />
+                <data android:pathPattern=".*\\..*\\.brushset" />
+                <data android:pathSuffix=".brushlibrary" />
+                <data android:pathPattern=".*\\.brushlibrary" />
+                <data android:pathPattern=".*\\..*\\.brushlibrary" />
+                <data android:pathSuffix=".swatches" />
+                <data android:pathPattern=".*\\.swatches" />
+                <data android:pathPattern=".*\\..*\\.swatches" />
+                <data android:pathSuffix=".psd" />
+                <data android:pathPattern=".*\\.psd" />
+                <data android:pathPattern=".*\\..*\\.psd" />
+                <data android:pathSuffix=".abr" />
+                <data android:pathPattern=".*\\.abr" />
+                <data android:pathPattern=".*\\..*\\.abr" />
+                <data android:pathSuffix=".sut" />
+                <data android:pathPattern=".*\\.sut" />
+                <data android:pathPattern=".*\\..*\\.sut" />
+                <data android:pathSuffix=".sutg" />
+                <data android:pathPattern=".*\\.sutg" />
+                <data android:pathPattern=".*\\..*\\.sutg" />
+                <data android:pathSuffix=".kpp" />
+                <data android:pathPattern=".*\\.kpp" />
+                <data android:pathPattern=".*\\..*\\.kpp" />
+                <data android:pathSuffix=".gbr" />
+                <data android:pathPattern=".*\\.gbr" />
+                <data android:pathPattern=".*\\..*\\.gbr" />
+                <data android:pathSuffix=".gih" />
+                <data android:pathPattern=".*\\.gih" />
+                <data android:pathPattern=".*\\..*\\.gih" />
+                <data android:pathSuffix=".vbr" />
+                <data android:pathPattern=".*\\.vbr" />
+                <data android:pathPattern=".*\\..*\\.vbr" />
+                <data android:pathSuffix=".bundle" />
+                <data android:pathPattern=".*\\.bundle" />
+                <data android:pathPattern=".*\\..*\\.bundle" />
+                <data android:pathSuffix=".aco" />
+                <data android:pathPattern=".*\\.aco" />
+                <data android:pathPattern=".*\\..*\\.aco" />
+                <data android:pathSuffix=".ase" />
+                <data android:pathPattern=".*\\.ase" />
+                <data android:pathPattern=".*\\..*\\.ase" />
+                <data android:pathSuffix=".usdz" />
+                <data android:pathPattern=".*\\.usdz" />
+                <data android:pathPattern=".*\\..*\\.usdz" />
+            </intent-filter>
+            <intent-filter tools:ignore="AppLinkUrlError">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:pathSuffix=".procreate" />
+                <data android:pathPattern=".*\\.procreate" />
+                <data android:pathPattern=".*\\..*\\.procreate" />
+                <data android:pathSuffix=".procraft" />
+                <data android:pathPattern=".*\\.procraft" />
+                <data android:pathPattern=".*\\..*\\.procraft" />
+                <data android:pathSuffix=".procraft-plugin" />
+                <data android:pathPattern=".*\\.procraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
+                <data android:pathSuffix=".procraftplugin" />
+                <data android:pathPattern=".*\\.procraftplugin" />
+                <data android:pathPattern=".*\\..*\\.procraftplugin" />
+                <data android:pathSuffix=".brush" />
+                <data android:pathPattern=".*\\.brush" />
+                <data android:pathPattern=".*\\..*\\.brush" />
+                <data android:pathSuffix=".brushset" />
+                <data android:pathPattern=".*\\.brushset" />
+                <data android:pathPattern=".*\\..*\\.brushset" />
+                <data android:pathSuffix=".brushlibrary" />
+                <data android:pathPattern=".*\\.brushlibrary" />
+                <data android:pathPattern=".*\\..*\\.brushlibrary" />
+                <data android:pathSuffix=".swatches" />
+                <data android:pathPattern=".*\\.swatches" />
+                <data android:pathPattern=".*\\..*\\.swatches" />
+                <data android:pathSuffix=".psd" />
+                <data android:pathPattern=".*\\.psd" />
+                <data android:pathPattern=".*\\..*\\.psd" />
+                <data android:pathSuffix=".abr" />
+                <data android:pathPattern=".*\\.abr" />
+                <data android:pathPattern=".*\\..*\\.abr" />
+                <data android:pathSuffix=".sut" />
+                <data android:pathPattern=".*\\.sut" />
+                <data android:pathPattern=".*\\..*\\.sut" />
+                <data android:pathSuffix=".sutg" />
+                <data android:pathPattern=".*\\.sutg" />
+                <data android:pathPattern=".*\\..*\\.sutg" />
+                <data android:pathSuffix=".kpp" />
+                <data android:pathPattern=".*\\.kpp" />
+                <data android:pathPattern=".*\\..*\\.kpp" />
+                <data android:pathSuffix=".gbr" />
+                <data android:pathPattern=".*\\.gbr" />
+                <data android:pathPattern=".*\\..*\\.gbr" />
+                <data android:pathSuffix=".gih" />
+                <data android:pathPattern=".*\\.gih" />
+                <data android:pathPattern=".*\\..*\\.gih" />
+                <data android:pathSuffix=".vbr" />
+                <data android:pathPattern=".*\\.vbr" />
+                <data android:pathPattern=".*\\..*\\.vbr" />
+                <data android:pathSuffix=".bundle" />
+                <data android:pathPattern=".*\\.bundle" />
+                <data android:pathPattern=".*\\..*\\.bundle" />
+                <data android:pathSuffix=".aco" />
+                <data android:pathPattern=".*\\.aco" />
+                <data android:pathPattern=".*\\..*\\.aco" />
+                <data android:pathSuffix=".ase" />
+                <data android:pathPattern=".*\\.ase" />
+                <data android:pathPattern=".*\\..*\\.ase" />
+                <data android:pathSuffix=".usdz" />
+                <data android:pathPattern=".*\\.usdz" />
+                <data android:pathPattern=".*\\..*\\.usdz" />
+            </intent-filter>
+        </activity>
+
+        <!-- the phone interface (Pocket), when it is the one chosen (Prefs' Pocket / Full): started by
+             MainActivity, which stays the launcher's and the files' way in; upright, the canvas
+             keeping its surface through other changes -->
+        <activity
+            android:name=".PocketActivity"
+            android:configChanges="screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.ProCraftPocket" />
+
+        <!-- the app's settings: also what Android's page for the app links to (and Pocket's Help's
+             Advanced settings, by that link); its Language row sets the app's own language -->
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.ProCraftSettings">
+            <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- the language picked in the settings, kept by AppCompat before Android 13 (from 13 the
+             system keeps it, AppCompat handing it over once on the update) -->
+        <service
+            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+            android:enabled="false"
+            android:exported="false">
+            <meta-data
+                android:name="autoStoreLocales"
+                android:value="true" />
+        </service>
+
+        <!-- the share sheet's Save to device: the system's picker over a see-through window -->
+        <activity
+            android:name=".SaveToDeviceActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- the share sheet's Save to Gallery: nothing shown but a note of how it went -->
+        <activity
+            android:name=".SaveToGalleryActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- the home screen's Recent artwork widget -->
+        <receiver
+            android:name=".gallery.RecentArtworkWidget"
+            android:exported="true"
+            android:label="@string/widget_recent_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_recent" />
+        </receiver>
+
+        <!-- hands exported pictures to other apps -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/shared_files" />
+        </provider>
+        <!-- what the phone interface shares (palettes, layers, artworks): from the cache's share folder only -->
+        <provider
+            android:name="io.github.artcraftandroid.procraftpocket.PocketShareProvider"
+            android:authorities="${applicationId}.pocketshare"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/pocket_share_paths" />
+        </provider>
+        <!-- artworks dragged out of the gallery, made when another app opens them -->
+        <provider
+            android:name=".gallery.DragProvider"
+            android:authorities="${applicationId}.drag"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
