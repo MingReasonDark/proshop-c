@@ -37,8 +37,13 @@ if (-not $Version) {
   $Version = ($line -replace '^procraft\.version=', '').Trim()
 }
 if (-not $Version) { throw 'no version: set VERSION or procraft.version in android\gradle.properties' }
-# the MSI's own version is numbers only: a beta's suffix is left out
+# the MSI's own version is numbers only: a beta's suffix is left out. ProShop C's
+# date numbering (0.0.9.2026.12.21) does not fit MSI fields, so it maps to
+# 9.26.1221 (official minor, two-digit year, month-day).
 $MsiVersion = ($Version -split '-')[0]
+if ($MsiVersion -match '^0\.0\.(\d+)\.(\d{4})\.(\d{2})\.(\d{2})') {
+  $MsiVersion = "$($Matches[1]).$($Matches[2].Substring(2)).$($Matches[3])$($Matches[4])"
+}
 # the machine it is for: its Rust target and the PE header's machine number
 $Arch = if ($env:ARCH) { $env:ARCH } else { 'x64' }
 if ($Arch -eq 'x64') {
