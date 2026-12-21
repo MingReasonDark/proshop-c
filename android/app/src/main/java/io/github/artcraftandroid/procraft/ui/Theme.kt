@@ -1,0 +1,475 @@
+package io.github.artcraftandroid.procraft.ui
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.github.artcraftandroid.procraft.core.InterfacePart
+
+/** Interface colours and sizes. Sizes in dp equal the measured points. */
+object Pc {
+    /** The light interface (Prefs) is on: panels and bars go light grey with dark text. */
+    var light by mutableStateOf(false)
+
+    /**
+     * The ProShop interface style (Prefs' Interface style) is on: the minimal top bar and
+     * floating dock (see ProShopChrome) over deep-navy frosted glass with a blue accent.
+     * Off, the original interface shows exactly as before; the choice is kept in the
+     * preferences (CanvasViewModel.proShopUi) and switching is immediate.
+     */
+    var proShop by mutableStateOf(false)
+
+    /** A colour for the interface as it is now: [dark], [light] on the light interface, or [pro] on ProShop's dark glass. */
+    private fun pick(dark: Long, light: Long, pro: Long = dark) =
+        Color(if (this.light) light else if (proShop) pro else dark)
+
+    /**
+     * A custom theme imported from a .procraft-theme file (Prefs, under Interface style):
+     * colours as #AARRGGBB or #RRGGBB, a corner radius in dp and a panel opacity 0..1.
+     * Null fields keep the built-in ProShop/original values; switching is immediate.
+     */
+    var customTheme by mutableStateOf<CustomTheme?>(null)
+
+    data class CustomTheme(
+        val name: String = "Custom",
+        val accent: Color? = null,
+        val accentFill: Color? = null,
+        val panel: Color? = null,
+        val card: Color? = null,
+        val glass: Color? = null,
+        val edge: Color? = null,
+        val row: Color? = null,
+        val cornerRadius: Float? = null,
+        val panelAlpha: Float? = null,
+    ) {
+        fun toJson(): String {
+            fun c(colour: Color?) = colour?.let { "\"#%08X\"".format(it.toArgb()) }
+            val fields = listOfNotNull(
+                "\"name\": \"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+                c(accent)?.let { "\"accent\": $it" },
+                c(accentFill)?.let { "\"accentFill\": $it" },
+                c(panel)?.let { "\"panel\": $it" },
+                c(card)?.let { "\"card\": $it" },
+                c(glass)?.let { "\"glass\": $it" },
+                c(edge)?.let { "\"edge\": $it" },
+                c(row)?.let { "\"row\": $it" },
+                cornerRadius?.let { "\"cornerRadius\": $it" },
+                panelAlpha?.let { "\"panelAlpha\": $it" },
+            )
+            return "{\n  " + fields.joinToString(",\n  ") + "\n}\n"
+        }
+
+        companion object {
+            /** Parses a .procraft-theme JSON text; null when nothing usable is in it. */
+            fun parse(json: String): CustomTheme? {
+                fun str(key: String) = Regex("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"").find(json)?.groupValues?.get(1)
+                fun colour(key: String): Color? {
+                    val raw = str(key)?.trim()?.removePrefix("#") ?: return null
+                    val value = raw.toLongOrNull(16) ?: return null
+                    return Color(if (raw.length <= 6) value or 0xFF000000 else value)
+                }
+                fun num(key: String) = Regex("\"" + key + "\"\\s*:\\s*(-?[0-9]+(?:\\.[0-9]+)?)").find(json)?.groupValues?.get(1)?.toFloatOrNull()
+                val theme = CustomTheme(
+                    name = str("name")?.takeIf { it.isNotBlank() } ?: "Custom",
+                    accent = colour("accent"), accentFill = colour("accentFill"),
+                    panel = colour("panel"), card = colour("card"), glass = colour("glass"),
+                    edge = colour("edge"), row = colour("row"),
+                    cornerRadius = num("cornerRadius")?.coerceIn(0f, 40f),
+                    panelAlpha = num("panelAlpha")?.coerceIn(0.2f, 1f),
+                )
+                val any = listOf(theme.accent, theme.accentFill, theme.panel, theme.card, theme.glass, theme.edge, theme.row).any { it != null } ||
+                    theme.cornerRadius != null || theme.panelAlpha != null
+                return theme.takeIf { any }
+            }
+        }
+    }
+
+    /** The corner radius panels and the dock use, a custom theme's or the built-in 16dp. */
+    val corner: Dp get() = (customTheme?.cornerRadius ?: 16f).dp
+
+    val Panel: Color
+        get() {
+            val base = customTheme?.panel ?: pick(0xF7262626, 0xF7E6E6E6, 0xF7141C28)
+            val alpha = customTheme?.panelAlpha ?: return base
+            return base.copy(alpha = alpha)
+        }
+    val Row: Color get() = customTheme?.row ?: pick(0xFF303030, 0xFFD8D8D8, 0xFF1E2938)
+
+    // ProShop's own glass and accent (the mockups' deep navy and blue), for its chrome;
+    // a custom theme's colours take their place where it gives them
+    val ProGlass: Color get() = customTheme?.glass ?: Color(0xE6141C28)
+    val ProCard: Color get() = customTheme?.card ?: Color(0xFF1B2432)
+    val ProEdge: Color get() = customTheme?.edge ?: Color(0x2EFFFFFF)
+    val ProAccent: Color get() = customTheme?.accent ?: Color(0xFF4DA3FF)
+    val ProAccentFill: Color get() = customTheme?.accentFill ?: Color(0xFF2F7CF6)
+
+    /** A plugin has the colour panel's Classic show a triangle in place of its square. */
+    var colourTriangle by mutableStateOf(false)
+
+    /** A plugin has the colour panel's sliders step one unit at a tap on either end. */
+    var colourSteps by mutableStateOf(false)
+
+    /** A plugin has the colour panel's swatch show the colour as the panel opened beside the colour now. */
+    var colourBefore by mutableStateOf(false)
+
+    /** A picker plugin's Classic square, while one is on: its picture, and where touches land and the knob sits. */
+    var picker by mutableStateOf<ClassicPicker?>(null)
+
+    /** How big each part of the interface shows next to the rest of it, as a plugin says (1: as the rest), in [InterfacePart]'s order. */
+    var partScales by mutableStateOf(List(InterfacePart.entries.size) { 1f })
+
+    /** How big [part] shows next to the rest of the interface. */
+    fun partScale(part: InterfacePart): Float = partScales.getOrElse(part.ordinal) { 1f }
+
+    /**
+     * How far the top bar's buttons sit below the window's top to clear a cutout over them (a
+     * camera's: see [Cutouts]); its glass reaches up over the cutout. Set by the canvas screen.
+     */
+    var barDrop by mutableStateOf(0.dp)
+
+    /**
+     * How far in from its edge the side bar stands to clear a cutout beside it (see [Cutouts]). Set
+     * by the canvas screen.
+     */
+    var sideBarShift by mutableStateOf(0.dp)
+
+    /** How far down the top bar reaches, as it shows: what hangs from it hangs from there. */
+    val barShown: Dp get() = barDrop + BarHeight * partScale(InterfacePart.TOP_BAR)
+
+    /** How far in from its edge the side bar reaches, as it shows: what keeps clear of it keeps clear of that. */
+    val sideBarShown: Dp get() = sideBarShift + SideBarWidth * partScale(InterfacePart.SIDE_BAR)
+
+    /** A plugin has the floating colour window show Classic's picker alone: no title or mode icons. */
+    var floatingPickerOnly by mutableStateOf(false)
+
+    /** Plugins' menus with choices for Classic's corner, while any has: a button there opens them. */
+    var classicMenu by mutableStateOf<ClassicMenu?>(null)
+
+    /** The panels a plugin lets be torn off into windows of their own. */
+    var floatingPanels by mutableStateOf(emptySet<io.github.artcraftandroid.procraft.core.FloatingPanel>())
+
+    /** The notices that show, as the plugins say: one of something done may not; one of something gone wrong always does. */
+    var noticesShown by mutableStateOf(io.github.artcraftandroid.procraft.core.NoticeKind.entries.toSet())
+
+    /** The accent a plugin gives the interface, if one does: drawn in place of the interface's blues. */
+    var accentGiven by mutableStateOf<Color?>(null)
+
+    /** [blue], one of the interface's own blues, or the accent a plugin gives in its place (its alpha kept). */
+    fun tinted(blue: Color): Color = accentGiven?.copy(alpha = blue.alpha) ?: blue
+
+    /** The accent [plugins] give, if any. */
+    fun accentOf(plugins: io.github.artcraftandroid.procraft.core.Plugins): Color? =
+        plugins.accentColour()?.let { Color(0xFF000000L or it.toLong()) }
+
+    val RowSelected: Color get() = tinted(if (proShop && !light) ProAccentFill else Color(0xFF0076FD))
+    val Accent: Color get() = tinted(if (proShop && !light) ProAccentFill else Color(0xFF0076FD))
+    val Text: Color get() = pick(0xFFFFFFFF, 0xFF222222, 0xFFFFFFFF)
+    val TextDim: Color get() = pick(0x99FFFFFF, 0x99000000)
+    val Disabled: Color get() = pick(0x4DFFFFFF, 0x4D000000)
+    val Divider: Color get() = pick(0x26FFFFFF, 0x1F000000)
+    val Surround: Color get() = if (proShop && !light) Color(0xFF0E1B2E) else Color(0xFF1C1C1C)
+
+    // the bar across the top of the canvas
+    /** Translucent: #333333 over white, as the bar measures. */
+    // light, see-through enough to read 226 over the light surround and 235 over white
+    val Bar: Color get() = pick(0xE61C1C1C, 0xCFE6E6E6, 0xF20D141F)
+    val BarText: Color get() = pick(0xFFAAAAAA, 0xFF3B3B3B, 0xFFC9D4E3)
+    val BarGlyph: Color get() = pick(0xFFC7C7C7, 0xFF373737, 0xFFD7E1EF)
+    val BarGlyphSelected: Color get() = tinted(if (proShop && !light) ProAccent else Color(0xFF0076FD))
+    val ActionDisc: Color get() = pick(0xFF141414, 0xFFEDEDED, 0xFF1E2938)
+    val ActionGlyph: Color get() = pick(0xFF969696, 0xFF646464, 0xFF9FB2C9)
+    val ColorRing: Color get() = pick(0xFF969696, 0xFF696969, 0xFF7E8FA8)
+    val BarHeight = 44.dp
+    val BarMargin = 40.dp
+    val BarButtonWidth = 44.dp
+    val BarButtonHeight = 38.dp
+    val GalleryWidth = 58.dp
+    val ActionDiscSize = 32.dp
+    val ColorDot = 31.dp
+
+    // the panels hanging from the top bar
+    val PopoverFill: Color get() = pick(0xFF383838, 0xFFE6E6E6, 0xFF141C28)
+    /** A panel's own material over the canvas: what is behind it shows through, blurred. */
+    val PopoverFrost: Color get() = pick(0xDE1E1E1E, 0xFFE6E6E6, 0xE6141C28)
+    /**
+     * The gallery's popovers: their glass as it shows over the gallery's dark (nothing blurs what
+     * is behind them there, and unblurred it shows through too sharply).
+     */
+    val GalleryPopover: Color get() = pick(0xFF212121, 0xFFE6E6E6, 0xFF141C28)
+    val PopoverShadow: Color get() = pick(0x38000000, 0x24000000)
+    val PopoverShadowRadius = 51.dp
+    val PopoverCorner: Dp get() = customTheme?.cornerRadius?.dp ?: if (proShop) 18.dp else 35.dp
+    val PopoverGap = 12.dp
+    val ArrowHeight = 12.dp
+    val ArrowShift = 2.dp
+    val PanelTitle: Color get() = pick(0xFFC7C7C7, 0xFF393939, 0xFFE8EEF6)
+    val PanelGlyph: Color get() = pick(0xFFC8C8C8, 0xFF393939, 0xFFC9D4E3)
+    val ChevronDisc: Color get() = pick(0xFF4C4C4C, 0xFFCFCFCF, 0xFF27334A)
+    val ChevronGlyph: Color get() = pick(0xFF2E2E2E, 0xFFE6E6E6, 0xFF1D2836)
+    // a little white over the panel, so they follow its frosting
+    val LayerRow: Color get() = pick(0x0DFFFFFF, 0xFFD8D8D8, 0xFF1B2432)
+    val BackgroundRow: Color get() = pick(0x0DFFFFFF, 0xFFD8D8D8, 0xFF1B2432)
+    val CheckFill: Color get() = pick(0xFFC7C7C7, 0xFF575757, 0xFFC9D4E3)
+    val ThumbBackground: Color get() = pick(0xFF4F4F4F, 0xFFC8C8C8, 0xFF2A3648)
+    /** A text layer's glyph on its thumbnail. */
+    val TextLayerGlyph: Color get() = pick(0xFFB8B8B8, 0xFF000000, 0xFFBAC7D8)
+    // the brush library is glass like the other panels: the sets on the panel's own frost, the
+    // brushes a shade darker, the set cells a little lighter (measured over white and over the
+    // dark surround: 58 / 31, 52 / 26, 64 / 42)
+    val SetColumn: Color get() = pick(0x00000000, 0xFFE6E6E6)
+    val SetCell: Color get() = pick(0x2E5B5B5B, 0xFFD7D7D7, 0xFF1E2938)
+    val BrushColumn: Color get() = pick(0x26000000, 0xFFE0E0E0, 0x331B2432)
+    val Grabber: Color get() = pick(0x7AC6C6C6, 0xFFB0B0B0, 0x7ACFD9E7)
+    val SwatchEdge: Color get() = pick(0xFF5A5A5A, 0xFFC0C0C0, 0xFF36455D)
+    /** The colour model's button left of the colour panel's swatches. */
+    val ModelButton: Color get() = pick(0xFF3A3A3A, 0xFFDCDCDC, 0xFF27334A)
+    val SaturationGrey get() = if (Pc.proShop && !Pc.light) Color(0xFF596A83) else Color(0xFF7F7F7F)
+    val ClearText: Color get() = pick(0xFFB5B5B5, 0xFF4A4A4A, 0xFFA9BCD4)
+    val EmptySwatch: Color get() = pick(0xFF2A2A2A, 0xFFD9D9D9, 0xFF1B2432)
+    val ValueGroup: Color get() = pick(0xFF434343, 0xFFD5D5D5, 0xFF1B2432)
+    val HexRow: Color get() = pick(0xFF414141, 0xFFD8D8D8, 0xFF1B2432)
+    val HexField: Color get() = pick(0xFF4B4B4B, 0xFFCFCFCF, 0xFF27334A)
+    val MenuFill: Color get() = pick(0xFF5A5C5B, 0xFFF0F0F0, 0xFF1B2432)
+    /** A menu's words: white, black on the light interface's menus. */
+    val MenuInk: Color get() = pick(0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF)
+    /** The small frosted menus: over the canvas what is behind shows through, blurred. */
+    val GlassMenu: Color get() = pick(0xCF313135, 0xFAF0F0F0, 0xE61B2432)
+    /** A small menu over a panel: the panel can't show through blurred, so it is nearly solid, grey. */
+    val GlassMenuOverPanel: Color get() = pick(0xFA222222, 0xFAF0F0F0, 0xFA1B2432)
+    val GlassMenuEdge: Color get() = pick(0x24FFFFFF, 0x14000000, 0x2EFFFFFF)
+    val RadioRing: Color get() = pick(0xFF606060, 0xFFB0B0B0, 0xFF5A6B84)
+    val MenuDanger: Color get() = pick(0xFFE84F51, 0xFFD93A3D)
+    val MenuLine: Color get() = pick(0x33FFFFFF, 0x26000000, 0x1FFFFFFF)
+    val MenuDisabled: Color get() = pick(0x66FFFFFF, 0x66000000)
+    val SliderRest: Color get() = pick(0xFF5A5A5A, 0xFFBEBEBE, 0xFF36455D)
+    val EmptySlot: Color get() = pick(0xFF555555, 0xFFC8C8C8, 0xFF324159)
+    // a dark wash on the panel's glass (26 over the dark surround, 44 over white)
+    val ActionsGroup: Color get() = pick(0x420C0C0C, 0xFFE8E8E8, 0x661B2432)
+    // a faint lightening of whatever the glass shows (+5 over the dark surround, +8 over white)
+    val ActionsSeparator: Color get() = pick(0x06FFFFFF, 0xFFE2E2E2)
+    /** An Actions row's text: dimmer than the panel's title (#a8a8a8 against #c7c7c7). */
+    val ActionsRow: Color get() = pick(0xFFA8A8A8, 0xFF393939, 0xFFD7E1EF)
+    val ActionsDisabled: Color get() = pick(0xFF5E5E5E, 0xFFABABAB, 0xFF394861)
+    val TabIdle: Color get() = pick(0xFFA3A3A3, 0xFF404040, 0xFF8FA0B8)
+    val SwitchOff: Color get() = pick(0xFF747377, 0xFFA9A8AC, 0xFF46566E)
+    val MessageBar: Color get() = pick(0xFF606060, 0xFFD0D0D0, 0xFF27334A)
+    val MessageText: Color get() = pick(0xFFB5B5B5, 0xFF3B3B3B, 0xFFB5C2D4)
+    val LoupeEdge get() = if (Pc.proShop && !Pc.light) Color(0xFF5A6B84) else Color(0xFF808080)
+    val SlideLabel: Color get() = pick(0xFFC1C1C1, 0xFF3D3D3D, 0xFFCAD5E4)
+    val SlideValue: Color get() = pick(0xFFEDEDED, 0xFF3D3D3D, 0xFFF2F5FA)
+    val SlideTrack: Color get() = pick(0xFF414141, 0xFFBEBEBE, 0xFF333F52)
+    val SwitchFixed: Color get() = pick(0xFF404040, 0xFFD2D2D2, 0xFF253146)
+    val SwitchFixedKnob: Color get() = pick(0xFF525252, 0xFFE9E9E9, 0xFF303E56)
+
+    /** The centre of tool button [index] (0 is the colour button, counting leftwards), from the bar's right edge. */
+    fun toolCentreFromRight(index: Int, barWidth: Dp): Dp {
+        val fit = barFit(barWidth)
+        return fit.margin + fit.button / 2 + (fit.button + fit.toolGap) * index
+    }
+
+    /** The centre of action button [index] (0 is actions, counting rightwards), from the bar's left edge. */
+    fun actionCentre(index: Int, barWidth: Dp): Dp {
+        val fit = barFit(barWidth)
+        return fit.margin + GalleryWidth + fit.actionGap + fit.button / 2 + (fit.button + fit.actionGap) * index
+    }
+
+    // the gallery; light, near white with dark grey inks and a frosted white capsule
+    val GalleryBackground: Color get() = pick(0xFF212121, 0xFFF0F0F0, 0xFF0E1B2E)
+    val GalleryTitle: Color get() = pick(0xFFF0F0F0, 0xFF3C3C3C, 0xFFF4F7FB)
+    val GalleryText: Color get() = pick(0xFFAAAAAA, 0xFF595959, 0xFFA9BCD4)
+    val GallerySize: Color get() = pick(0xFF666666, 0xFF6A6A6A, 0xFF7E90A9)
+    val Capsule: Color get() = pick(0xFF1C1C1C, 0xF0F7F7F7, 0xE6141C28)
+    val CapsuleEdge: Color get() = pick(0xFF393939, 0x0F000000, 0xFF222D40)
+    val LightPanel get() = if (Pc.proShop && !Pc.light) Color(0xFF161E2A) else Color(0xFFD5D5D5)
+    val LightText get() = if (Pc.proShop && !Pc.light) Color(0xFFE8EEF6) else Color(0xFF393939)
+    val LightRowStrong get() = if (Pc.proShop && !Pc.light) Color(0xFF243146) else Color(0xFFE1E1E1)
+    val LightRow get() = if (Pc.proShop && !Pc.light) Color(0xFF1E2938) else Color(0xFFDEDEDE)
+    val LightSeparator get() = if (Pc.proShop && !Pc.light) Color(0xFF33445C) else Color(0xFFD2D2D2)
+    val LightChip get() = if (Pc.proShop && !Pc.light) Color(0xFF2E4A73) else Color(0xFFD6D6D6)
+    // the side bar
+    // the bar and the tracks translucent, each straight over what is behind (#2d2d2d and #676767
+    // over white; light 235 and 244); the thumbs opaque (#a6a6a6 over white and over the dark
+    // surround alike; white on the light look), each with a soft shadow a point below it
+    val SideBar: Color get() = pick(0xE7171717, 0xCFE5E5E5, 0xE6141C28)
+    val SliderTrack: Color get() = pick(0xC93E3E3E, 0xBFF0F0F0, 0xC9243044).let { c -> sliderLook.trackOpacity?.let { c.copy(alpha = it) } ?: c }
+
+    /** How the side bar's slider tracks look as a plugin says (their opacity, and whether what is behind is frosted). */
+    var sliderLook by mutableStateOf(io.github.artcraftandroid.procraft.core.SliderLook(null, null))
+    // a lighter rim round each track, more of what is behind showing through it (#5a5a5a over the
+    // dark surround, #969696 over white; light 249 over white)
+    val SliderRim: Color get() = pick(0xB96E6E6E, 0xB9F7F7F7, 0xB9485871)
+    val SliderRimWidth = 0.8.dp
+    // a hairline round each track's window in the bar, a little darker than the bar (38 against
+    // the dark bar's 45 over white, about 220 against the light bar's 235)
+    val SliderEdge: Color get() = pick(0x28000000, 0x10000000)
+    val SliderEdgeWidth = 0.5.dp
+    val SliderThumb: Color get() = pick(0xFFA6A6A6, 0xFFFFFFFF, 0xFF4DA3FF)
+    /**
+     * A value saved on a slider (a notch): a short bar across the track, mid grey and see-through
+     * on either look, so that it shows on the dark track and the light one (119 over the dark
+     * track's 103 and 162 over the light one's 244, over white).
+     */
+    val NotchMark get() = if (Pc.proShop && !Pc.light) Color(0xB35A6B84) else Color(0xB3808080)
+    // the modify outline and undo and redo: light, the dark look's grey turned over (105 and
+    // about 204 over the light bar)
+    val SideGlyph: Color get() = pick(0xFF969696, 0xFF696969, 0xFFC9D4E3)
+    val SideGlyphDisabled: Color get() = pick(0x1AFFFFFF, 0x22000000)
+    val SideBarWidth = 51.dp
+    val SideBarHeight = 519.dp
+    val SideBarCorner = 20.dp
+    val SliderWidth = 40.dp
+    val SliderHeight = 170.dp
+    val SliderCorner = 13.dp
+    val ThumbWidth = 32.dp
+    val ThumbHeight = 18.dp
+    val ThumbInset = 4.dp
+    val ModifySize = 22.5.dp
+    val ModifyStroke = 2.4.dp
+    val ModifyCorner = 6.dp
+
+    /**
+     * The gaps between the tool buttons and between the action buttons for a bar [width] wide:
+     * the room left after both margins picks one of five steps.
+     */
+    private fun barGaps(width: Dp): Pair<Dp, Dp> {
+        val room = width - BarMargin * 2
+        return when {
+            room < 435.dp -> 2.dp to 4.dp
+            room < 530.dp -> 8.dp to 14.dp
+            room < 625.dp -> 26.dp to 14.dp
+            room < 730.dp -> 8.dp to 14.dp
+            else -> 26.dp to 14.dp
+        }
+    }
+
+    /** The top bar's spacing: its margins, the gaps between its tool and action buttons, and how wide those are. */
+    data class BarFit(val margin: Dp, val toolGap: Dp, val actionGap: Dp, val button: Dp) {
+        /** The width it takes for the bar's two ends not to meet: Gallery and four actions, seven tools. */
+        val needs: Dp get() = margin * 2 + GalleryWidth + (button + actionGap) * 4 + button * 7 + toolGap * 6
+    }
+
+    /** Tighter and tighter, for windows too narrow for the measured steps. */
+    private val NarrowBars = listOf(
+        BarFit(BarMargin, 8.dp, 14.dp, BarButtonWidth),
+        BarFit(BarMargin, 2.dp, 4.dp, BarButtonWidth),
+        BarFit(16.dp, 2.dp, 4.dp, BarButtonWidth),
+        BarFit(8.dp, 0.dp, 0.dp, BarButtonWidth),
+        BarFit(8.dp, 0.dp, 0.dp, 36.dp),
+        BarFit(4.dp, 0.dp, 0.dp, 32.dp),
+        // a phone a little narrower than 360 (its display size made larger): the buttons' glyphs
+        // drawn smaller with them, so the tools never cover Selection and Transform
+        BarFit(4.dp, 0.dp, 0.dp, 28.dp),
+        BarFit(2.dp, 0.dp, 0.dp, 26.dp),
+    )
+
+    /** How much smaller than drawn a top bar button [width] wide draws its glyph: none down to 32. */
+    fun barGlyphScale(width: Dp): Float = (width / 32.dp).coerceAtMost(1f)
+
+    /**
+     * The spacing of a top bar [width] wide: the measured step for that width, or where its two
+     * ends would run into each other (a narrow window, as in split screen) the first of
+     * [NarrowBars] that keeps them apart.
+     */
+    fun barFit(width: Dp): BarFit {
+        val (tool, action) = barGaps(width)
+        val measured = BarFit(BarMargin, tool, action, BarButtonWidth)
+        return if (measured.needs <= width) measured else NarrowBars.firstOrNull { it.needs <= width } ?: NarrowBars.last()
+    }
+
+}
+
+/**
+ * The open canvas's colour space: its colours (0xRRGGBB values) are Display P3 numbers or sRGB
+ * ones. The window is in wide colour, so P3 colours show as they are.
+ */
+object CanvasSpace {
+    var p3 by mutableStateOf(false)
+        private set
+
+    /**
+     * How the canvas shows a colour of its own, when not as its numbers say: as a CMYK canvas's
+     * press prints it, or an imported profile's colour in Display P3.
+     */
+    private var shown by mutableStateOf<((Int) -> Int)?>(null)
+    private val seen = HashMap<Int, Int>()
+    private val displayP3 by lazy { android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3) }
+
+    /** The canvas's colours are Display P3 numbers (else sRGB), shown through [shown] if given. */
+    fun set(p3: Boolean, shown: ((Int) -> Int)? = null) {
+        seen.clear()
+        this.p3 = p3
+        this.shown = shown
+    }
+
+    /** A canvas colour, in the canvas's space. */
+    fun color(rgb: Int): Color {
+        val f = shown
+        val c = if (f == null) rgb else seen.getOrPut(rgb) { f(rgb) }
+        return if (p3) {
+            Color(((c shr 16) and 0xFF) / 255f, ((c shr 8) and 0xFF) / 255f, (c and 0xFF) / 255f, 1f, androidx.compose.ui.graphics.colorspace.ColorSpaces.DisplayP3)
+        } else {
+            Color(0xFF000000 or c.toLong())
+        }
+    }
+
+    /** [bitmap], of the canvas's colours, marked with the canvas's space (before Android 10, a copy so marked). */
+    fun tag(bitmap: android.graphics.Bitmap): android.graphics.Bitmap {
+        if (!p3) return bitmap
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            bitmap.setColorSpace(displayP3)
+            return bitmap
+        }
+        // a bitmap's space can't be changed before Android 10: its pixels go into one made in it
+        val config = bitmap.config ?: android.graphics.Bitmap.Config.ARGB_8888
+        val tagged = android.graphics.Bitmap.createBitmap(bitmap.width, bitmap.height, config, true, displayP3)
+        val pixels = java.nio.ByteBuffer.allocate(bitmap.byteCount)
+        bitmap.copyPixelsToBuffer(pixels)
+        pixels.rewind()
+        tagged.copyPixelsFromBuffer(pixels)
+        return tagged
+    }
+
+    /**
+     * The colour (0xRRGGBB) of [bitmap]'s pixel at [x], [y] as its numbers say, in the space it is
+     * marked with: a canvas colour, for a picture marked by [tag]. Bitmap.getPixel gives it in sRGB:
+     * a Display P3 picture's colours were picked as other numbers, other colours (discord).
+     */
+    fun pixel(bitmap: android.graphics.Bitmap, x: Int, y: Int): Int {
+        val one = android.graphics.Bitmap.createBitmap(bitmap, x, y, 1, 1)
+        if (one.config != android.graphics.Bitmap.Config.ARGB_8888) return bitmap.getPixel(x, y) and 0xFFFFFF
+        val px = java.nio.ByteBuffer.allocate(4)
+        one.copyPixelsToBuffer(px)
+        val a = px.get(3).toInt() and 0xFF
+        if (a == 0) return 0
+        // (premultiplied, unless the picture says not)
+        val c = { k: Int ->
+            val v = px.get(k).toInt() and 0xFF
+            if (one.isPremultiplied) ((v * 255 + a / 2) / a).coerceAtMost(255) else v
+        }
+        return (c(0) shl 16) or (c(1) shl 8) or c(2)
+    }
+}
+
+/**
+ * A picker plugin's Classic square: [pick] gives the saturation and brightness at a point and [point] where they sit
+ * (points 0..1 across and down); [picture] draws it for a hue, a side in pixels, premultiplied RGBA (none if it
+ * couldn't be drawn: its plugin goes off). If it picks the hue too, on a ring of its own: [hue] gives the hue a touch
+ * starting at a point picks (none where it picks saturation and brightness), and [huePoint] where a hue's knob sits
+ * (none while the hue slider has the hue).
+ */
+class ClassicPicker(
+    val pick: (Float, Float) -> List<Float>?,
+    val point: (Float, Float) -> List<Float>?,
+    val picture: (Float, Int) -> ByteArray?,
+    val hue: (Float, Float) -> Float? = { _, _ -> null },
+    val huePoint: (Float) -> List<Float>? = { null },
+)
+
+/** Plugins' menus at Classic's corner: their [choices] (each its icon, words and whether it stands now), and [choose], which picks one by its key. */
+class ClassicMenu(
+    val choices: List<io.github.artcraftandroid.procraft.core.PluginChoice>,
+    val choose: (String) -> Unit,
+)

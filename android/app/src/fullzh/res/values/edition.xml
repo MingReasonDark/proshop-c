@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the Chinese localisation, coexisting with the official app under its own package -->
+    <string name="app_name" translatable="false">ProShop C</string>
+    <string name="widget_recent_description">在 ProShop C 中開啟上次編輯的作品。</string>
+</resources>

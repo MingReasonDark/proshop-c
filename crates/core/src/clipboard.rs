@@ -1,0 +1,705 @@
+//! Copy, cut and paste, the canvas flipped, and pictures brought in as layers.
+
+use procraft_engine::document::{LayerId, LayerKind, SmartImage, SmartResample};
+use procraft_engine::geom::IRect;
+
+use crate::layers::ThumbnailImage;
+use crate::{CanvasSession, State};
+
+/// What bringing in a moving picture's frames did: how many came in as layers, and whether the
+/// canvas ran out of room for more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FramesInserted {
+    pub added: u32,
+    pub full: bool,
+}
+
+/// The most frames brought in from one moving picture.
+const MOST_FRAMES: usize = 999;
+
+impl State {
+    /// The current layer's pixels within the selection (all of it without one), the canvas's
+    /// size.
+    fn selected_pixels(&mut self) -> Option<Vec<u8>> {
+        self.canvas.as_ref().zip(self.gpu.as_ref())?;
+        let current = self.doc.current();
+        // a group has no pixels of its own to copy
+        if !self.doc.pixel_layer_ids().any(|id| id == current) {
+            return None;
+        }
+        let (w, h) = (self.doc.width(), self.doc.height());
+        let clear = || vec![0u8; w as usize * h as usize * 4];
+        // only what is selected where the layer is painted is read back; the rest is clear
+        let mask = self.selection.clone();
+        let selected = mask.as_ref().map_or(Some(IRect::from_size(w, h)), crate::layer_ops::mask_rect);
+        let painted = self.painted_box(current);
+        let Some(rect) = selected.zip(painted).map(|(a, b)| a.intersect(b)).filter(|r| !r.is_empty()) else {
+            return Some(clear());
+        };
+        let mut part = self.layer_part(current, rect)?;
+        if let Some(mask) = &mask {
+            let taken = crate::layer_ops::mask_part(mask, rect);
+            for (px, &m) in part.as_chunks_mut::<4>().0.iter_mut().zip(&taken) {
+                let k = u16::from(m);
+                for c in px.iter_mut() {
+                    *c = ((u16::from(*c) * k + 127) / 255) as u8;
+                }
+            }
+        }
+        // the whole canvas: the part is the copy
+        if rect == IRect::from_size(w, h) && part.len() == w as usize * h as usize * 4 {
+            return Some(part);
+        }
+        // the part put back in its place
+        let mut out = clear();
+        let (row, x0, y0) = (rect.width() as usize * 4, rect.x0.max(0) as usize, rect.y0.max(0) as usize);
+        for (y, from) in part.chunks(row.max(1)).enumerate() {
+            let at = ((y0 + y) * w as usize + x0) * 4;
+            if let Some(to) = out.get_mut(at..at + row) {
+                to.copy_from_slice(from);
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `image`'s straight colours premultiplied, as layers hold them.
+pub(crate) fn premultiplied(mut image: ThumbnailImage) -> ThumbnailImage {
+    for px in image.rgba.as_chunks_mut::<4>().0 {
+        let a = u16::from(px[3]);
+        for c in px.iter_mut().take(3) {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    image
+}
+
+/// A copy (premultiplied, as layers hold it) in straight colours, as other apps take pictures off
+/// the system's clipboard. Premultiplied again it is the copy as it was, to the last bit.
+pub fn copy_straight(image: &ThumbnailImage) -> ThumbnailImage {
+    ThumbnailImage { width: image.width, height: image.height, rgba: crate::project::straight_alpha(&image.rgba) }
+}
+
+/// The resolution a copy's picture says it is, as other apps take it: 132 pixels an inch, in
+/// pixels a metre.
+pub const COPY_PIXELS_A_METRE: u32 = 5197;
+
+/// A picture in straight colours as a PNG for other apps: its transparency kept, carrying the
+/// colour profile `icc` its colours are in (none if empty) and 132 pixels an inch. None if it
+/// can't be made (its pixels aren't the size it says).
+pub fn picture_png(straight: &ThumbnailImage, icc: &[u8]) -> Option<Vec<u8>> {
+    let (w, h) = (straight.width, straight.height);
+    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if len == 0 || straight.rgba.len() != len {
+        return None;
+    }
+    let mut info = png::Info::with_size(w, h);
+    info.color_type = png::ColorType::Rgba;
+    info.bit_depth = png::BitDepth::Eight;
+    info.pixel_dims =
+        Some(png::PixelDimensions { xppu: COPY_PIXELS_A_METRE, yppu: COPY_PIXELS_A_METRE, unit: png::Unit::Meter });
+    if !icc.is_empty() {
+        info.icc_profile = Some(std::borrow::Cow::Borrowed(icc));
+    }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::with_info(&mut out, info).ok()?;
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().ok()?;
+    writer.write_image_data(&straight.rgba).ok()?;
+    writer.finish().ok()?;
+    Some(out)
+}
+
+/// A copy (premultiplied) written at `path` as the PNG the system's clipboard hands other apps
+/// ([`picture_png`], carrying `icc`): whole, or not at all. Whether it was.
+#[uniffi::export]
+pub fn write_copy_png(image: ThumbnailImage, icc: Vec<u8>, path: String) -> bool {
+    let Some(png) = picture_png(&copy_straight(&image), &icc) else { return false };
+    let written = crate::project::write_atomically(std::path::Path::new(&path), |p| {
+        crate::storage::write(p, &png).map_err(|e| crate::project::file_error(crate::message!("copying"), e))
+    });
+    written.is_ok()
+}
+
+/// What a layer made of a picture is called, and the undo step that made it.
+#[derive(Clone, Copy, Debug)]
+struct Named {
+    layer: &'static str,
+    step: &'static str,
+    /// An empty current layer takes the picture rather than a new layer (keeping its name).
+    fills_empty: bool,
+}
+
+/// A picture brought in: pasted, a photo or a file inserted. On a layer of its own, unless the
+/// current one is empty.
+const BROUGHT_IN: Named =
+    Named { layer: crate::message!("Inserted Image"), step: crate::message!("Imported Image"), fills_empty: true };
+/// A copy of what is selected put back on a layer of its own.
+const FROM_SELECTION: Named =
+    Named { layer: crate::message!("From selection"), step: crate::message!("new layer"), fills_empty: false };
+
+/// `image` placed on a `width` × `height` canvas: centred, and scaled down to fit when `fit` and
+/// it is larger (premultiplied RGBA8; anything outside is cut off).
+fn placed(image: ThumbnailImage, width: u32, height: u32, fit: bool) -> Option<Vec<u8>> {
+    let (iw, ih) = (image.width as usize, image.height as usize);
+    if iw == 0 || ih == 0 || image.rgba.len() != iw * ih * 4 {
+        return None;
+    }
+    // the canvas's size: as it is
+    if (image.width, image.height) == (width, height) {
+        return Some(image.rgba);
+    }
+    let (w, h) = (width as usize, height as usize);
+    let scale = if fit { (w as f32 / iw as f32).min(h as f32 / ih as f32).min(1.0) } else { 1.0 };
+    let (sw, sh) = ((iw as f32 * scale).round().max(1.0) as usize, (ih as f32 * scale).round().max(1.0) as usize);
+    let (ox, oy) = ((w as i64 - sw as i64) / 2, (h as i64 - sh as i64) / 2);
+    let mut out = vec![0u8; w * h * 4];
+    // the target columns on the canvas, and each one's nearest source column (scaling only ever
+    // shrinks), worked out once
+    let (x0, x1) = ((-ox).max(0) as usize, ((w as i64 - ox).min(sw as i64)).max(0) as usize);
+    let cols: Vec<usize> = (x0..x1).map(|x| (((x as f32 + 0.5) / scale) as usize).min(iw - 1)).collect();
+    let unscaled = scale == 1.0;
+    for y in 0..sh {
+        let ty = oy + y as i64;
+        if ty < 0 || ty >= h as i64 {
+            continue;
+        }
+        let sy = (((y as f32 + 0.5) / scale) as usize).min(ih - 1);
+        let at = (ty as usize * w + (ox + x0 as i64) as usize) * 4;
+        let Some(to) = out.get_mut(at..at + (x1 - x0) * 4) else { continue };
+        let row = image.rgba.get(sy * iw * 4..(sy + 1) * iw * 4).unwrap_or_default();
+        if unscaled {
+            // a row as it is
+            if let Some(from) = row.get(x0 * 4..x1 * 4) {
+                to.copy_from_slice(from);
+            }
+            continue;
+        }
+        for (px, &sx) in to.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            if let Some(from) = row.get(sx * 4..sx * 4 + 4) {
+                px.copy_from_slice(from);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A copy as it goes on a `width` × `height` canvas, and whether it is fitted there: from a canvas
+/// this size it lands where it was; from another size its painted part is centred, scaled down
+/// only if it is larger, so nothing of it is cut off.
+fn to_paste(image: ThumbnailImage, width: u32, height: u32) -> (ThumbnailImage, bool) {
+    if (image.width, image.height) == (width, height) {
+        return (image, false);
+    }
+    let whole = IRect::from_size(image.width, image.height);
+    let Some(rect) = crate::layer_ops::painted_rect(&image.rgba, image.width).filter(|&r| r != whole) else {
+        return (image, true);
+    };
+    let (row, x0, x1) = (image.width as usize * 4, rect.x0 as usize * 4, rect.x1 as usize * 4);
+    let mut rgba = Vec::with_capacity((x1 - x0) * rect.height() as usize);
+    for line in image.rgba.chunks_exact(row.max(1)).skip(rect.y0 as usize).take(rect.height() as usize) {
+        rgba.extend_from_slice(line.get(x0..x1).unwrap_or_default());
+    }
+    (ThumbnailImage { width: rect.width(), height: rect.height(), rgba }, true)
+}
+
+/// `pixels` (premultiplied RGBA8, `width` wide) mirrored left to right, or top to bottom (as the
+/// GPU's flip should).
+#[cfg(test)]
+pub(crate) fn flipped(pixels: &[u8], width: usize, horizontal: bool) -> Vec<u8> {
+    let rows: Vec<&[[u8; 4]]> = pixels.as_chunks::<4>().0.chunks(width.max(1)).collect();
+    if horizontal {
+        rows.iter().flat_map(|r| r.iter().rev()).flatten().copied().collect()
+    } else {
+        rows.iter().rev().flat_map(|r| r.iter()).flatten().copied().collect()
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// The current layer within the selection, to paste later.
+    pub fn copy_layer(&self) -> Option<ThumbnailImage> {
+        self.frames_laid_first();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let rgba = st.selected_pixels()?;
+        Some(ThumbnailImage { width: st.doc.width(), height: st.doc.height(), rgba })
+    }
+
+    /// The colour profile a copy's colours are in, which its picture for other apps carries.
+    pub fn copy_profile(&self) -> Vec<u8> {
+        self.shared.lock().doc.picture_icc()
+    }
+
+    /// The whole canvas as it shows, to paste later.
+    pub fn copy_canvas(&self) -> Option<ThumbnailImage> {
+        let mut guard = self.shared.lock_finished();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        st.flush();
+        let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+        canvas.render_finished(gpu, &mut st.doc);
+        let rgba = canvas.read_composite(gpu).ok()?;
+        Some(ThumbnailImage { width: st.doc.width(), height: st.doc.height(), rgba })
+    }
+
+    /// Copies the current layer within the selection, then clears that.
+    pub fn cut_layer(&self) -> Option<ThumbnailImage> {
+        let copied = self.copy_layer()?;
+        self.clear_layer();
+        Some(copied)
+    }
+
+    /// A new layer above the current one holding `image` where it was copied from (from a canvas
+    /// of another size, what is painted of it centred and scaled down to fit), named as a picture
+    /// brought in is; or the current layer holding it, if that is an empty one to paint on (it
+    /// keeps its name); or the current mask, if a plugin says to and it can. Returns the layer's
+    /// id.
+    pub fn paste(&self, image: ThumbnailImage) -> Option<u64> {
+        let (image, fit) = self.to_paste(image);
+        if let Some(pasted) = self.mask_to_paste_into().and_then(|mask| self.paste_into(mask, image.clone(), fit)) {
+            return Some(pasted);
+        }
+        self.add_picture(image, fit, false, Some(BROUGHT_IN), false)
+    }
+
+    /// As [`paste`](Self::paste), for a copy of what is selected put back at once (Copy & Paste,
+    /// Cut & Paste, Duplicate): its layer is named for where it came from.
+    pub fn paste_from_selection(&self, image: ThumbnailImage) -> Option<u64> {
+        let (image, fit) = self.to_paste(image);
+        if let Some(pasted) = self.mask_to_paste_into().and_then(|mask| self.paste_into(mask, image.clone(), fit)) {
+            return Some(pasted);
+        }
+        self.add_picture(image, fit, false, Some(FROM_SELECTION), false)
+    }
+
+    /// Whether what is pasted now goes into the current mask: through a plugin a row at a time, which
+    /// on a big canvas takes a moment.
+    pub fn pastes_into_mask(&self) -> bool {
+        self.mask_to_paste_into().is_some()
+    }
+
+    /// As [`paste`](Self::paste), on a private layer: one the gallery's thumbnail leaves out.
+    pub fn paste_private(&self, image: ThumbnailImage) -> Option<u64> {
+        let (image, fit) = self.to_paste(image);
+        self.add_picture(image, fit, true, Some(BROUGHT_IN), false)
+    }
+
+    /// A new layer above the current one holding `image` (a photo or file, straight RGBA8),
+    /// centred and scaled down to fit (on a private layer, one the gallery's thumbnail leaves
+    /// out, if `private`), named as a picture brought in is, or the current layer holding it if
+    /// that is an empty one to paint on (and private, for a private one); returns its id. It is
+    /// a smart layer: the picture is kept whole at its own size, so transforming the layer
+    /// draws it again from the original and scaling it down and up loses nothing (one too big
+    /// to keep whole is an ordinary layer, scaled to fit as before). Painting on it waits until
+    /// it is rasterized.
+    pub fn insert_image(&self, image: ThumbnailImage, private: bool) -> Option<u64> {
+        self.add_picture(premultiplied(image), true, private, Some(BROUGHT_IN), true)
+    }
+
+    /// As [`insert_image`](Self::insert_image), for one of a video's frames: a layer named as a
+    /// new one is.
+    pub fn insert_frame(&self, image: ThumbnailImage, private: bool) -> Option<u64> {
+        self.add_picture(premultiplied(image), true, private, None, false)
+    }
+
+    /// The current mask holding `image` (from another app, straight RGBA8), centred and scaled
+    /// down to fit, if a plugin says to and it can; whether it does.
+    pub fn paste_picture_into_mask(&self, image: ThumbnailImage) -> bool {
+        self.mask_to_paste_into().is_some_and(|mask| self.paste_into(mask, premultiplied(image), true).is_some())
+    }
+
+    /// The frames of the animated GIF `bytes` as layers above the current one, each fitted to the
+    /// canvas, for as many as there is room: Animation Assist comes on (unless it is on already),
+    /// and each frame is held for as long as the file shows it at the animation's frame rate.
+    /// None if it isn't a GIF of more than one frame (a still picture: insert it as one).
+    pub fn insert_gif_frames(&self, bytes: Vec<u8>, private: bool) -> Option<FramesInserted> {
+        if procraft_engine::gif::frame_count(&bytes) < 2 {
+            return None;
+        }
+        let (width, height) = procraft_engine::gif::size(&bytes)?;
+        // each frame's layer and how long it shows, ms
+        let mut held: Vec<(LayerId, u32)> = Vec::new();
+        let mut full = false;
+        procraft_engine::gif::frames(&bytes, |rgba, ms| {
+            let mut image = ThumbnailImage { width, height, rgba: rgba.to_vec() };
+            // straight to premultiplied
+            for px in image.rgba.as_chunks_mut::<4>().0 {
+                let a = u16::from(px[3]);
+                for c in px.iter_mut().take(3) {
+                    *c = ((u16::from(*c) * a + 127) / 255) as u8;
+                }
+            }
+            let Some(id) = self.add_picture(image, true, private, None, false) else {
+                full = true;
+                return false;
+            };
+            held.push((LayerId(id), ms));
+            held.len() < MOST_FRAMES
+        })?;
+        if held.is_empty() {
+            return Some(FramesInserted { added: 0, full });
+        }
+        let assisted = self.shared.lock().doc.animation.as_ref().is_some_and(|a| !a.pages);
+        if !assisted {
+            self.set_animation_assist(true);
+        }
+        // each shown for as many of the animation's frames as its time takes, at the rate it has
+        // now (turned on from Page Assist, its own)
+        if let Some(a) = self.shared.lock().doc.animation.as_mut() {
+            let fps = f64::from(a.fps.max(1));
+            for &(id, ms) in &held {
+                let shown = ((f64::from(ms) * fps / 1000.0).round() as u32).max(1);
+                a.set_hold(id, shown - 1);
+            }
+        }
+        Some(FramesInserted { added: held.len() as u32, full })
+    }
+
+    /// Mirrors every layer of the canvas, left to right or (not `horizontal`) top to bottom, as
+    /// one undo step. The drawing guide is mirrored with them, so it stays where it was on the
+    /// picture.
+    pub fn flip_canvas(&self, horizontal: bool) {
+        self.frames_laid_first();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        st.flush();
+        let ids: Vec<LayerId> = st.doc.layer_ids().collect();
+        if st.canvas.is_none() {
+            return;
+        }
+        // plugins' layers' items mirrored with their pixels, in the same step (those whose plugin
+        // can't move them become ordinary layers)
+        let before = st.doc.clone();
+        let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
+        let flip = if horizontal {
+            procraft_engine::geom::Affine { a: -1.0, b: 0.0, c: 0.0, d: 1.0, e: w, f: 0.0 }
+        } else {
+            procraft_engine::geom::Affine { a: 1.0, b: 0.0, c: 0.0, d: -1.0, e: 0.0, f: h }
+        };
+        let mut doc = st.doc.clone();
+        let moved = st.move_all_items(flip, &mut doc);
+        let rasterized =
+            doc.layers().iter().zip(before.layers()).any(|(a, b)| a.plugin.is_none() && b.plugin.is_some());
+        // the guide goes with the picture (undone with it)
+        doc.guide.mirror(w, h, horizontal);
+        let guide_moved = doc.guide != before.guide;
+        // paint kept off the canvas is cut off as the canvas turns over (undone with it)
+        let mut outside_dropped = false;
+        for id in &ids {
+            if doc.layer(*id).is_some_and(|l| l.outside.is_some()) {
+                doc.set_outside(*id, None);
+                outside_dropped = true;
+            }
+        }
+        // a smart layer's picture is mirrored with its pixels: its place flipped, so drawing it
+        // again from the original gives the picture as flipped (undone with it)
+        let mut smart_moved = false;
+        for id in &ids {
+            if let Some(smart) = doc.layer(*id).and_then(|l| l.smart.clone()) {
+                doc.set_smart(*id, Some(smart.with_transform(smart.affine().then(flip))));
+                smart_moved = true;
+            }
+        }
+        st.doc = doc;
+        let Some(canvas) = st.canvas.as_mut() else { return };
+        canvas.name_next_step(if horizontal {
+            crate::message!("flip canvas horizontally")
+        } else {
+            crate::message!("flip canvas vertically")
+        });
+        // mirrored on the GPU, nothing read back
+        if rasterized || guide_moved || outside_dropped || smart_moved {
+            canvas.flip_layers_and_document(ids, horizontal, before);
+        } else {
+            canvas.flip_layers(ids, horizontal);
+        }
+        st.flush();
+        if let Some(made) = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step) {
+            st.note_moved_data(made, moved);
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+    }
+}
+
+impl CanvasSession {
+    /// A copy as it goes on this canvas, and whether it is fitted there ([`to_paste`]).
+    fn to_paste(&self, image: ThumbnailImage) -> (ThumbnailImage, bool) {
+        let (w, h) = {
+            let st = self.shared.lock();
+            (st.doc.width(), st.doc.height())
+        };
+        to_paste(image, w, h)
+    }
+
+    /// The current layer, if it is a mask and a plugin says what is pasted goes into it.
+    fn mask_to_paste_into(&self) -> Option<LayerId> {
+        let st = self.shared.lock();
+        let current = st.doc.current();
+        let is_mask = st.doc.layer(current).is_some_and(|l| l.kind == LayerKind::Mask);
+        let asked = is_mask && st.hooks.as_ref().is_some_and(|hooks| hooks.paste_mask());
+        (asked && !st.doc.is_locked(current)).then_some(current)
+    }
+
+    /// `mask` holds `image` as the plugin makes it, a row at a time: one undo step. None if it
+    /// couldn't. What takes a while is done with the session free.
+    fn paste_into(&self, mask: LayerId, image: ThumbnailImage, fit: bool) -> Option<u64> {
+        let (width, height, hooks) = {
+            let st = self.shared.lock();
+            (st.doc.width(), st.doc.height(), st.hooks.clone()?)
+        };
+        let mut pixels = placed(image, width, height, fit)?;
+        if !hooks.paste_rows(&mut pixels, width as usize) {
+            return None;
+        }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let canvas = st.canvas.as_mut()?;
+        canvas.name_next_step(crate::message!("paste"));
+        canvas.write_layer(mask, pixels);
+        st.revision += 1;
+        self.shared.frame(st);
+        Some(mask.0)
+    }
+
+    /// `image` on a new layer above the current one, `named` (its layer's name and its undo step's;
+    /// none: as a new layer is), or in the current layer if it is empty and `named` says so.
+    /// `smart`: the layer keeps the picture whole at its own size (a picture brought in from a
+    /// file), its pixels drawn from it; one too big to keep whole is an ordinary layer.
+    fn add_picture(
+        &self,
+        image: ThumbnailImage,
+        fit: bool,
+        private: bool,
+        named: Option<Named>,
+        smart: bool,
+    ) -> Option<u64> {
+        let (w, h) = {
+            let st = self.shared.lock();
+            (st.doc.width(), st.doc.height())
+        };
+        let smart = smart
+            .then(|| SmartImage::placed(image.width, image.height, image.rgba.clone(), w, h))
+            .flatten();
+        let pixels = match &smart {
+            Some(smart) => smart.render(w, h, SmartResample::Bilinear)?,
+            None => placed(image, w, h, fit)?,
+        };
+        let (name, step) =
+            named.map_or((None, crate::message!("new layer")), |n| (Some((n.layer, crate::tr(n.layer))), n.step));
+        if named.is_some_and(|n| n.fills_empty)
+            && let Some(id) = self.fill_empty_current(&pixels, private, step, smart.clone())
+        {
+            return Some(id);
+        }
+        // none if there is no room for it (the new layer may take the last)
+        let id = self.change(step, |d| {
+            d.has_room(1).then(|| {
+                let id = d.add_layer();
+                d.set_private(id, private);
+                if let Some((key, name)) = name {
+                    // named for where the picture came from, following the language
+                    // until renamed
+                    d.set_default_name(id, key, None, name);
+                }
+                if let Some(smart) = smart {
+                    d.set_smart(id, Some(smart));
+                }
+                id.0
+            })
+        })?;
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        // only what is painted is sent (the new layer is clear elsewhere): a copied layer comes
+        // the canvas's size, often mostly clear
+        if let (Some(canvas), Some(gpu), Some(rect)) =
+            (st.canvas.as_mut(), st.gpu.as_ref(), crate::layer_ops::painted_rect(&pixels, w))
+        {
+            let part = if rect == IRect::from_size(w, h) {
+                pixels
+            } else {
+                let (row, x0, x1) = (w as usize * 4, rect.x0 as usize * 4, rect.x1 as usize * 4);
+                let mut part = Vec::with_capacity((x1 - x0) * rect.height() as usize);
+                for line in pixels.chunks_exact(row.max(1)).skip(rect.y0 as usize).take(rect.height() as usize) {
+                    part.extend_from_slice(line.get(x0..x1).unwrap_or_default());
+                }
+                part
+            };
+            canvas.upload_layer_part(gpu, LayerId(id), rect, &part).ok()?;
+        }
+        st.note_smart_sources();
+        st.revision += 1;
+        self.shared.frame(st);
+        Some(id)
+    }
+
+    /// The current layer holding `pixels` (the canvas's size, premultiplied) as the undo step
+    /// `step`, if it is an empty layer to paint on: not a group, mask, text, filter or plugin's
+    /// layer, not locked, and private if the picture is (a picture brought in may go on a private
+    /// layer only privately). It keeps its name, and is shown at full opacity, as a new layer
+    /// would be. Returns its id; none if it isn't such a layer.
+    fn fill_empty_current(
+        &self,
+        pixels: &[u8],
+        private: bool,
+        step: &str,
+        smart: Option<SmartImage>,
+    ) -> Option<u64> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let id = st.doc.current();
+        let takes = st.doc.layer(id).is_some_and(|l| {
+            l.kind == LayerKind::Paint
+                && l.text.is_none()
+                && l.plugin.is_none()
+                && l.filter.is_none()
+                && l.smart.is_none()
+                && (l.private || !private)
+        });
+        if !takes || st.doc.is_locked(id) || st.canvas.is_none() || st.gpu.is_none() {
+            return None;
+        }
+        // (painted_box flushes what is queued and asks the GPU: the whole canvas if it can't tell)
+        if st.painted_box(id).is_some() {
+            return None;
+        }
+        let w = st.doc.width();
+        // only what is painted is written (the layer is clear elsewhere)
+        let part = crate::layer_ops::painted_rect(pixels, w).map(|rect| {
+            let (row, x0, x1) = (w as usize * 4, rect.x0 as usize * 4, rect.x1 as usize * 4);
+            let mut part = Vec::with_capacity((x1 - x0) * rect.height() as usize);
+            for line in pixels.chunks_exact(row.max(1)).skip(rect.y0 as usize).take(rect.height() as usize) {
+                part.extend_from_slice(line.get(x0..x1).unwrap_or_default());
+            }
+            (id, rect, part)
+        });
+        let before = st.doc.clone();
+        st.doc.set_visible(id, true);
+        st.doc.set_opacity(id, 1.0);
+        if let Some(smart) = smart {
+            st.doc.set_smart(id, Some(smart));
+        }
+        crate::layers::note_layers(step, before.layers().len(), &st.doc);
+        let canvas = st.canvas.as_mut()?;
+        canvas.name_next_step(step);
+        canvas.write_layer_parts_and_document(part.into_iter().collect(), before);
+        st.note_smart_sources();
+        st.revision += 1;
+        self.shared.frame(st);
+        Some(id.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flips_mirror_rows_and_columns() {
+        // two by two: red green / blue white
+        let px: Vec<u8> = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]].concat();
+        assert_eq!(
+            flipped(&px, 2, true),
+            [[0, 255, 0, 255], [255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 255, 255]].concat()
+        );
+        assert_eq!(
+            flipped(&px, 2, false),
+            [[0, 0, 255, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]].concat()
+        );
+    }
+
+    /// Every premultiplied pixel there is (each colour no more than its alpha), a row an alpha.
+    fn every_premultiplied() -> ThumbnailImage {
+        let mut rgba = Vec::new();
+        for a in 0..=255u8 {
+            for c in 0..=255u8 {
+                let c = c.min(a);
+                rgba.extend_from_slice(&[c, a - c, c / 2, a]);
+            }
+        }
+        ThumbnailImage { width: 256, height: 256, rgba }
+    }
+
+    #[test]
+    fn a_copy_in_straight_colours_premultiplies_back_as_it_was() {
+        let copy = every_premultiplied();
+        let straight = copy_straight(&copy);
+        // the alpha as it was, the colours brought out of it
+        assert!(straight.rgba.chunks(4).zip(copy.rgba.chunks(4)).all(|(s, c)| s[3] == c[3]));
+        assert_eq!(&straight.rgba[(200 * 256 + 50) * 4..][..4], &[64, 191, 32, 200]);
+        assert_eq!(premultiplied(straight), copy);
+    }
+
+    #[test]
+    fn a_copy_as_a_png_keeps_its_transparency() {
+        let copy = every_premultiplied();
+        let png = picture_png(&copy_straight(&copy), &[]).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut out = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut out).unwrap();
+        assert_eq!((info.width, info.height), (256, 256));
+        assert_eq!((info.color_type, info.bit_depth), (png::ColorType::Rgba, png::BitDepth::Eight));
+        out.truncate(info.buffer_size());
+        assert_eq!(out, copy_straight(&copy).rgba);
+        // clear stays clear, half shows half
+        assert_eq!(out[3], 0);
+        assert_eq!(out[(128 * 256 + 10) * 4 + 3], 128);
+        // pasted back here, it is the copy
+        assert_eq!(premultiplied(ThumbnailImage { width: 256, height: 256, rgba: out }), copy);
+    }
+
+    #[test]
+    fn a_copy_as_a_png_carries_its_profile_and_132_pixels_an_inch() {
+        let icc = procraft_engine::icc::icc(procraft_engine::profile::Profile::DisplayP3);
+        let copy = ThumbnailImage { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 0, 0] };
+        let png = picture_png(&copy_straight(&copy), &icc).unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let info = reader.info();
+        assert_eq!(info.icc_profile.as_deref(), Some(&icc[..]));
+        let dims = info.pixel_dims.unwrap();
+        assert_eq!((dims.xppu, dims.yppu, dims.unit), (5197, 5197, png::Unit::Meter));
+        assert_eq!((f64::from(dims.xppu) * 0.0254).round(), 132.0);
+        // none given, none carried
+        let png = picture_png(&copy_straight(&copy), &[]).unwrap();
+        assert!(png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap().info().icc_profile.is_none());
+    }
+
+    #[test]
+    fn a_copy_that_isnt_its_size_makes_no_png() {
+        assert!(picture_png(&ThumbnailImage { width: 3, height: 3, rgba: vec![0; 8] }, &[]).is_none());
+        assert!(picture_png(&ThumbnailImage { width: 0, height: 0, rgba: vec![] }, &[]).is_none());
+        let dir = std::env::temp_dir().join(format!("procraft-copy-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("copy.png");
+        let bad = ThumbnailImage { width: 2, height: 2, rgba: vec![0; 4] };
+        assert!(!write_copy_png(bad, vec![], path.to_string_lossy().into_owned()));
+        assert!(!path.exists());
+        let good = ThumbnailImage { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 0, 0, 0] };
+        assert!(write_copy_png(good, vec![], path.to_string_lossy().into_owned()));
+        assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_are_centred_and_fitted() {
+        let image = ThumbnailImage { width: 4, height: 2, rgba: vec![200; 4 * 2 * 4] };
+        let on = placed(image, 8, 8, true).unwrap();
+        // centred: rows 3 and 4, columns 2 to 5
+        assert_eq!(on[(3 * 8 + 2) * 4], 200);
+        assert_eq!(on[(3 * 8 + 1) * 4], 0);
+        let big = ThumbnailImage { width: 16, height: 16, rgba: vec![9; 16 * 16 * 4] };
+        let fitted = placed(big, 8, 8, true).unwrap();
+        assert!(fitted.iter().all(|&v| v == 9));
+        let same = ThumbnailImage { width: 8, height: 8, rgba: (0..=255).cycle().take(8 * 8 * 4).collect() };
+        assert_eq!(placed(same.clone(), 8, 8, false).unwrap(), same.rgba);
+        assert!(placed(ThumbnailImage { width: 3, height: 3, rgba: vec![] }, 8, 8, true).is_none());
+    }
+}

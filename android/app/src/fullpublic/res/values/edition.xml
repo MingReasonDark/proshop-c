@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="public_edition">true</bool>
+    <bool name="phone_interface_first">false</bool>
+    <string name="app_name" translatable="false">ProShop C</string>
+</resources>
